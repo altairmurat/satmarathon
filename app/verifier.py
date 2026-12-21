@@ -166,6 +166,7 @@ class GeminiRepostVerifier:
                         "mime_type": "application/json",
                         "schema": RepostVerificationResult.model_json_schema(),
                     },
+                    generation_config={"thinking_level": "low"},
                     store=False,
                     timeout=35.0,
                 )
