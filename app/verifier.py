@@ -1,10 +1,32 @@
 import logging
+import time
 from typing import List
 
 from google import genai
 from pydantic import BaseModel, Field
 
 logger = logging.getLogger(__name__)
+
+TRANSIENT_ERROR_MARKERS = (
+    "503",
+    "429",
+    "500",
+    "502",
+    "504",
+    "service_unavailable",
+    "resource_exhausted",
+    "high demand",
+    "overloaded",
+    "rate limit",
+    "quota",
+    "timed out",
+    "timeout",
+)
+
+
+def _is_transient_model_error(exc: Exception) -> bool:
+    msg = str(exc).lower()
+    return any(marker in msg for marker in TRANSIENT_ERROR_MARKERS)
 
 
 class RepostVerificationResult(BaseModel):
@@ -46,11 +68,22 @@ class GeminiRepostVerifier:
         self,
         api_key: str,
         model: str = "gemini-4-hydrogen",
+        fallback_models: List[str] | None = None,
         required_channels: List[str] | None = None,
         extra_criteria: str = "",
     ):
         self.client = genai.Client(api_key=api_key) if api_key else None
         self.model = model
+        default_fallbacks = [
+            "gemini-3.5-flash-lite",
+            "gemini-3.1-flash-lite",
+            "gemini-4-neon",
+        ]
+        raw_chain = [model] + (
+            fallback_models if fallback_models is not None else default_fallbacks
+        )
+        # Deduplicate while preserving order
+        self.model_chain: List[str] = list(dict.fromkeys(m for m in raw_chain if m))
         self.required_channels = required_channels or ["@yourSATbuddy", "@upswithaltair"]
         self.extra_criteria = extra_criteria
 
@@ -83,33 +116,56 @@ class GeminiRepostVerifier:
             "requirement for the SAT Marathon (Dec 26-28, 2026)."
         )
 
-        interaction = self.client.interactions.create(
-            model=self.model,
-            system_instruction=system_instruction,
-            input=[
-                {"type": "text", "text": prompt},
-                {
-                    "type": "image",
-                    "data": image_b64,
-                    "mime_type": mime_type,
-                },
-            ],
-            response_format={
-                "type": "text",
-                "mime_type": "application/json",
-                "schema": RepostVerificationResult.model_json_schema(),
-            },
-            store=False,
-        )
+        last_exc: Exception | None = None
+        for idx, candidate_model in enumerate(self.model_chain):
+            try:
+                interaction = self.client.interactions.create(
+                    model=candidate_model,
+                    system_instruction=system_instruction,
+                    input=[
+                        {"type": "text", "text": prompt},
+                        {
+                            "type": "image",
+                            "data": image_b64,
+                            "mime_type": mime_type,
+                        },
+                    ],
+                    response_format={
+                        "type": "text",
+                        "mime_type": "application/json",
+                        "schema": RepostVerificationResult.model_json_schema(),
+                    },
+                    store=False,
+                )
 
-        if not interaction.output_text:
-            raise RuntimeError("Gemini returned an empty response for screenshot verification.")
+                if not interaction.output_text:
+                    raise RuntimeError(
+                        f"{candidate_model} returned an empty response for screenshot verification."
+                    )
 
-        result = RepostVerificationResult.model_validate_json(interaction.output_text)
-        logger.info(
-            "Gemini repost check: valid=%s confidence=%.2f type=%s",
-            result.is_valid_repost,
-            result.confidence,
-            result.detected_share_type,
-        )
-        return result
+                result = RepostVerificationResult.model_validate_json(interaction.output_text)
+                logger.info(
+                    "Gemini repost check (%s): valid=%s confidence=%.2f type=%s",
+                    candidate_model,
+                    result.is_valid_repost,
+                    result.confidence,
+                    result.detected_share_type,
+                )
+                return result
+            except Exception as exc:
+                last_exc = exc
+                has_next = idx + 1 < len(self.model_chain)
+                if has_next and _is_transient_model_error(exc):
+                    next_model = self.model_chain[idx + 1]
+                    logger.warning(
+                        "Model %s unavailable/busy (%s); falling back immediately to %s",
+                        candidate_model,
+                        exc,
+                        next_model,
+                    )
+                    time.sleep(0.8)
+                    continue
+                raise
+
+        assert last_exc is not None
+        raise last_exc

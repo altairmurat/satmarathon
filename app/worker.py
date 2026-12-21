@@ -66,15 +66,18 @@ class ScreenshotVerificationWorker:
                 logger.exception("Error in screenshot verification worker loop: %s", exc)
             self._stop_event.wait(self.settings.check_interval_seconds)
 
-    def process_batch(self, batch_size: int = 5) -> int:
+    def process_batch(self, batch_size: int = 3) -> int:
         pending = self.db.claim_pending_screenshots(limit=batch_size)
         if not pending:
             return 0
 
         processed = 0
-        for item in pending:
+        for idx, item in enumerate(pending):
             if self._stop_event.is_set():
                 break
+            if idx > 0:
+                # Pace requests within a batch to stay well under RPM limits
+                self._stop_event.wait(2.0)
             self._process_one(item)
             processed += 1
         return processed
@@ -108,7 +111,9 @@ class ScreenshotVerificationWorker:
                 user_id,
                 exc,
             )
-            requeued = self.db.requeue_or_fail_screenshot(screenshot_id, str(exc))
+            requeued = self.db.requeue_or_fail_screenshot(
+                screenshot_id, str(exc), max_retries=6
+            )
             if not requeued:
                 markup = None
                 if self.settings.admin_ids:

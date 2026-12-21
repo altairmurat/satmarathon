@@ -10,7 +10,7 @@ from app.bot_handlers import MarathonBotService
 from app.config import Settings
 from app.database import Database
 from app.server import create_app
-from app.verifier import RepostVerificationResult
+from app.verifier import GeminiRepostVerifier, RepostVerificationResult
 from app.worker import ScreenshotVerificationWorker
 
 
@@ -228,6 +228,46 @@ class TestMarathonBotFlow(unittest.TestCase):
             )
             self.assertEqual(ok_resp.status_code, 200)
             self.assertEqual(ok_resp.json(), {"ok": True})
+
+    @patch("app.verifier.time.sleep")
+    @patch("app.verifier.genai.Client")
+    def test_verifier_falls_back_on_503_high_demand(self, mock_client_cls, _mock_sleep):
+        mock_client = MagicMock()
+        mock_client_cls.return_value = mock_client
+
+        valid_json = RepostVerificationResult(
+            is_valid_repost=True,
+            confidence=0.96,
+            detected_share_type="telegram_story",
+            reason_ru="Ок",
+            reason_en="Ok",
+        ).model_dump_json()
+
+        def side_effect(**kwargs):
+            if kwargs["model"] == "gemini-4-hydrogen":
+                raise RuntimeError(
+                    "Error code: 503 - {'error': {'message': 'gemini-4-hydrogen is currently experiencing high demand', 'code': 'service_unavailable'}}"
+                )
+            return SimpleNamespace(output_text=valid_json)
+
+        mock_client.interactions.create.side_effect = side_effect
+
+        real_verifier = GeminiRepostVerifier(
+            api_key="TEST_KEY",
+            model="gemini-4-hydrogen",
+            fallback_models=["gemini-3.5-flash-lite", "gemini-3.1-flash-lite"],
+        )
+        res = real_verifier.verify_screenshot("ZmFrZQ==", "image/jpeg")
+        self.assertTrue(res.is_valid_repost)
+        self.assertEqual(mock_client.interactions.create.call_count, 2)
+        self.assertEqual(
+            mock_client.interactions.create.call_args_list[0].kwargs["model"],
+            "gemini-4-hydrogen",
+        )
+        self.assertEqual(
+            mock_client.interactions.create.call_args_list[1].kwargs["model"],
+            "gemini-3.5-flash-lite",
+        )
 
 
 if __name__ == "__main__":

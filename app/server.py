@@ -31,6 +31,7 @@ def create_app(settings: Optional[Settings] = None) -> FastAPI:
     verifier = GeminiRepostVerifier(
         api_key=cfg.gemini_api_key,
         model=cfg.gemini_model,
+        fallback_models=cfg.gemini_fallback_models,
         required_channels=cfg.required_channels,
         extra_criteria=cfg.repost_verification_criteria,
     )

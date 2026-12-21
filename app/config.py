@@ -50,7 +50,14 @@ class Settings:
         "without reposting/forwarding/sharing it to a story or another chat does NOT count."
     )
     gemini_model: str = "gemini-4-hydrogen"
-    check_interval_seconds: int = 10
+    gemini_fallback_models: List[str] = field(
+        default_factory=lambda: [
+            "gemini-3.5-flash-lite",
+            "gemini-3.1-flash-lite",
+            "gemini-4-neon",
+        ]
+    )
+    check_interval_seconds: int = 12
     admin_ids: List[int] = field(default_factory=list)
     database_url: str = ""
     db_path: str = "marathon.db"
@@ -98,9 +105,15 @@ def load_settings() -> Settings:
     else:
         secret = "dev-webhook-secret"
 
-    interval = max(3, int(os.getenv("CHECK_INTERVAL_SECONDS", "10").strip() or "10"))
+    interval = max(3, int(os.getenv("CHECK_INTERVAL_SECONDS", "12").strip() or "12"))
     port = int(os.getenv("PORT", "10000").strip() or "10000")
     keep_img = os.getenv("KEEP_IMAGE_AFTER_CHECK", "false").lower() in ("1", "true", "yes")
+
+    raw_fallbacks = os.getenv(
+        "GEMINI_FALLBACK_MODELS",
+        "gemini-3.5-flash-lite,gemini-3.1-flash-lite,gemini-4-neon",
+    )
+    fallback_models = [m.strip() for m in raw_fallbacks.split(",") if m.strip()]
 
     criteria = os.getenv("REPOST_VERIFICATION_CRITERIA", "").strip()
     default_criteria = Settings.__dataclass_fields__["repost_verification_criteria"].default
@@ -113,6 +126,7 @@ def load_settings() -> Settings:
         repost_post_url=os.getenv("REPOST_POST_URL", "https://t.me/upswithaltair").strip(),
         repost_verification_criteria=criteria or default_criteria,
         gemini_model=os.getenv("GEMINI_MODEL", "gemini-4-hydrogen").strip() or "gemini-4-hydrogen",
+        gemini_fallback_models=fallback_models,
         check_interval_seconds=interval,
         admin_ids=_parse_admin_ids(os.getenv("ADMIN_IDS", "")),
         database_url=os.getenv("DATABASE_URL", "").strip(),
