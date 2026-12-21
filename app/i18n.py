@@ -43,7 +43,8 @@ def render_welcome(
             f"📋 <b>Steps to join:</b>\n"
             f"{s1} <b>Step 1:</b> Subscribe to {ch_links_en}\n"
             f"{s2} <b>Step 2:</b> Repost our post and send a screenshot here\n"
-            f"{s3} <b>Step 3:</b> Get the link to the Marathon Group"
+            f"{s3} <b>Step 3:</b> Get the link to the Marathon Group\n\n"
+            f"💬 If any errors or questions come up: @taltrm"
         )
 
     return (
@@ -53,7 +54,8 @@ def render_welcome(
         f"📋 <b>Что нужно сделать:</b>\n"
         f"{s1} <b>Шаг 1:</b> Подпишись на {ch_links}\n"
         f"{s2} <b>Шаг 2:</b> Сделай репост нашего поста и отправь скриншот сюда\n"
-        f"{s3} <b>Шаг 3:</b> Получи ссылку на группу марафона"
+        f"{s3} <b>Шаг 3:</b> Получи ссылку на группу марафона\n\n"
+        f"💬 Если возникнут ошибки или вопросы: @taltrm"
     )
 
 
@@ -143,6 +145,22 @@ MESSAGES: Dict[str, Dict[str, str]] = {
             "<i>{reason}</i>\n\n"
             "Please send a new screenshot clearly showing your repost."
         ),
+    },
+    "repost_rejected_sent_to_admin": {
+        "ru": (
+            "⚠️ ИИ не смог автоматически подтвердить репост (<i>{reason}</i>), "
+            "поэтому я сразу отправил твой скриншот организатору на проверку.\n\n"
+            "Можешь дождаться ответа или сразу отправить другой скриншот сюда."
+        ),
+        "en": (
+            "⚠️ AI couldn't confirm the repost automatically (<i>{reason}</i>), "
+            "so I've forwarded your screenshot directly to an organizer for review.\n\n"
+            "You can wait for approval or send another screenshot right away."
+        ),
+    },
+    "auto_sent_to_admin_on_error": {
+        "ru": "📨 Скриншот передан организатору на проверку — скоро пришлю ссылку!",
+        "en": "📨 Your screenshot was forwarded to an organizer for review — I'll send the link shortly!",
     },
     "repost_check_error": {
         "ru": "⚠️ Не удалось проверить скриншот. Отправь его ещё раз, пожалуйста.",

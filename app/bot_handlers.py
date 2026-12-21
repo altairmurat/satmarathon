@@ -50,6 +50,71 @@ class MarathonBotService:
             except Exception as exc:
                 logger.warning("Failed to notify admin %s: %s", admin_id, exc)
 
+    def send_screenshot_to_admins_for_review(
+        self,
+        user_id: int,
+        telegram_file_id: str,
+        note: str,
+    ) -> bool:
+        """Forwards a screenshot to all configured admins with 1-tap Approve / Reject buttons."""
+        if not self.settings.admin_ids:
+            return False
+
+        user = self.db.get_user(user_id) or {"user_id": user_id}
+        self.db.set_manual_review_requested(user_id, True)
+
+        adm_markup = types.InlineKeyboardMarkup()
+        adm_markup.row(
+            types.InlineKeyboardButton("✅ Approve", callback_data=f"adm_app:{user_id}"),
+            types.InlineKeyboardButton("❌ Reject", callback_data=f"adm_rej:{user_id}"),
+        )
+
+        uname_display = f"@{user['username']}" if user.get("username") else "no username"
+        first_name = user.get("first_name") or ""
+        short_note = (note or "N/A")[:350]
+        caption = (
+            f"🙋 <b>Проверка репоста (Admin Panel)</b>\n"
+            f"Ученик: <b>{html.escape(first_name)}</b> ({html.escape(uname_display)})\n"
+            f"ID: <code>{user_id}</code>\n"
+            f"Причина: <i>{html.escape(short_note)}</i>"
+        )
+
+        delivered = False
+        for admin_id in self.settings.admin_ids:
+            try:
+                self.bot.send_photo(
+                    admin_id,
+                    telegram_file_id,
+                    caption=caption,
+                    parse_mode="HTML",
+                    reply_markup=adm_markup,
+                )
+                delivered = True
+            except Exception:
+                try:
+                    self.bot.send_document(
+                        admin_id,
+                        telegram_file_id,
+                        caption=caption,
+                        parse_mode="HTML",
+                        reply_markup=adm_markup,
+                    )
+                    delivered = True
+                except Exception:
+                    try:
+                        self.bot.send_message(
+                            admin_id,
+                            caption,
+                            parse_mode="HTML",
+                            reply_markup=adm_markup,
+                        )
+                        delivered = True
+                    except Exception as exc:
+                        logger.warning(
+                            "Failed sending review card to admin %s: %s", admin_id, exc
+                        )
+        return delivered
+
     def build_main_keyboard(
         self, lang: str, missing_channels: Optional[List[str]] = None, invite_link: Optional[str] = None
     ) -> types.InlineKeyboardMarkup:
@@ -467,44 +532,11 @@ def register_handlers(bot: telebot.TeleBot, service: MarathonBotService) -> None
                 bot.answer_callback_query(call.id)
                 return
 
-            db.set_manual_review_requested(user["user_id"], True)
-            adm_markup = types.InlineKeyboardMarkup()
-            adm_markup.row(
-                types.InlineKeyboardButton(
-                    "✅ Approve", callback_data=f"adm_app:{user['user_id']}"
-                ),
-                types.InlineKeyboardButton(
-                    "❌ Reject", callback_data=f"adm_rej:{user['user_id']}"
-                ),
+            service.send_screenshot_to_admins_for_review(
+                user_id=user["user_id"],
+                telegram_file_id=latest["telegram_file_id"],
+                note=latest.get("rejection_reason") or "Manual review requested",
             )
-            uname_display = f"@{user['username']}" if user.get("username") else "no username"
-            caption = (
-                f"🙋 <b>Manual Repost Review Request</b>\n"
-                f"User: <b>{html.escape(user.get('first_name') or '')}</b> ({html.escape(uname_display)})\n"
-                f"ID: <code>{user['user_id']}</code>\n"
-                f"Last AI note: <i>{html.escape(latest.get('rejection_reason') or 'N/A')}</i>"
-            )
-            for admin_id in settings.admin_ids:
-                try:
-                    bot.send_photo(
-                        admin_id,
-                        latest["telegram_file_id"],
-                        caption=caption,
-                        parse_mode="HTML",
-                        reply_markup=adm_markup,
-                    )
-                except Exception:
-                    try:
-                        bot.send_document(
-                            admin_id,
-                            latest["telegram_file_id"],
-                            caption=caption,
-                            parse_mode="HTML",
-                            reply_markup=adm_markup,
-                        )
-                    except Exception as exc:
-                        logger.warning("Failed sending manual review media to admin %s: %s", admin_id, exc)
-
             bot.answer_callback_query(call.id)
             bot.send_message(call.message.chat.id, t("manual_review_sent", lang), parse_mode="HTML")
             return
@@ -521,6 +553,17 @@ def register_handlers(bot: telebot.TeleBot, service: MarathonBotService) -> None
             target_user = db.get_user(target_id)
             if not target_user:
                 bot.answer_callback_query(call.id, "User not found")
+                return
+            if target_user.get("invite_link"):
+                bot.answer_callback_query(call.id, "ℹ️ User already received their link!")
+                try:
+                    bot.edit_message_reply_markup(
+                        chat_id=call.message.chat.id,
+                        message_id=call.message.message_id,
+                        reply_markup=None,
+                    )
+                except Exception:
+                    pass
                 return
             target_lang = target_user["lang"]
             db.set_manual_review_requested(target_id, False)

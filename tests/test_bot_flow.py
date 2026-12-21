@@ -9,6 +9,7 @@ from fastapi.testclient import TestClient
 from app.bot_handlers import MarathonBotService
 from app.config import Settings
 from app.database import Database
+from app.i18n import render_welcome
 from app.server import create_app
 from app.verifier import GeminiRepostVerifier, RepostVerificationResult
 from app.worker import ScreenshotVerificationWorker
@@ -171,7 +172,7 @@ class TestMarathonBotFlow(unittest.TestCase):
             self.db.is_duplicate_screenshot_from_other_user(3001, "same_sha256", "u_same")
         )
 
-    def test_rejected_screenshot_increments_failed_attempts(self):
+    def test_rejected_screenshot_immediately_sent_to_admin(self):
         user_id = 4001
         self.db.upsert_user(user_id, "u4", "Dana", None, default_lang="ru")
         self.db.enqueue_screenshot(
@@ -194,7 +195,39 @@ class TestMarathonBotFlow(unittest.TestCase):
         user = self.db.get_user(user_id)
         self.assertEqual(user["repost_verified"], 0)
         self.assertEqual(user["failed_attempts"], 1)
+        self.assertEqual(user["manual_review_requested"], 1)
         self.assertIsNone(user["invite_link"])
+        # Sent immediately to admin 999 on first failure
+        self.bot.send_photo.assert_called_once()
+        self.assertEqual(self.bot.send_photo.call_args.args[0], 999)
+        self.assertEqual(self.bot.send_photo.call_args.args[1], "f4")
+
+    def test_ai_error_immediately_sent_to_admin_without_requeue(self):
+        user_id = 4002
+        self.db.upsert_user(user_id, "u5", "Arman", None, default_lang="ru")
+        self.db.enqueue_screenshot(
+            user_id=user_id,
+            telegram_file_id="f5",
+            file_unique_id="uniq_5",
+            sha256_hash="hash_5",
+            mime_type="image/jpeg",
+            image_b64="abc",
+        )
+        self.verifier.verify_screenshot.side_effect = RuntimeError("503 service_unavailable")
+
+        self.worker.process_batch()
+        user = self.db.get_user(user_id)
+        self.assertEqual(user["manual_review_requested"], 1)
+        self.assertFalse(self.db.has_active_screenshot(user_id))
+        self.bot.send_photo.assert_called_once()
+        self.assertEqual(self.bot.send_photo.call_args.args[0], 999)
+        self.assertEqual(self.bot.send_photo.call_args.args[1], "f5")
+
+    def test_welcome_contains_support_contact(self):
+        ru_msg = render_welcome("ru", "Altair", ["@yourSATbuddy", "@upswithaltair"], False, False, False)
+        en_msg = render_welcome("en", "Altair", ["@yourSATbuddy", "@upswithaltair"], False, False, False)
+        self.assertIn("@taltrm", ru_msg)
+        self.assertIn("@taltrm", en_msg)
 
     @patch("app.server.telebot.TeleBot")
     def test_fastapi_health_and_webhook_secret_auth(self, mock_telebot_cls):
