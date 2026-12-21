@@ -1,0 +1,29 @@
+services:
+  - type: web
+    name: satmarathon-bot
+    runtime: python
+    plan: free
+    buildCommand: pip install -r requirements.txt
+    startCommand: python main.py
+    healthCheckPath: /health
+    envVars:
+      - key: PYTHON_VERSION
+        value: "3.11.9"
+      - key: TELEGRAM_BOT_TOKEN
+        sync: false
+      - key: GEMINI_API_KEY
+        sync: false
+      - key: MARATHON_GROUP_ID
+        sync: false
+      - key: REQUIRED_CHANNELS
+        value: "@yourSATbuddy,@upswithaltair"
+      - key: REPOST_POST_URL
+        value: "https://t.me/upswithaltair"
+      - key: GEMINI_MODEL
+        value: "gemini-4-hydrogen"
+      - key: CHECK_INTERVAL_SECONDS
+        value: "10"
+      - key: ADMIN_IDS
+        sync: false
+      - key: DATABASE_URL
+        sync: false

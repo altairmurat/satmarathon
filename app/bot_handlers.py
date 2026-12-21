@@ -1,0 +1,646 @@
+import base64
+import hashlib
+import html
+import logging
+import threading
+from dataclasses import dataclass
+from typing import Dict, List, Optional, Tuple
+
+import telebot
+from telebot import types
+from telebot.apihelper import ApiTelegramException
+
+from app.config import Settings
+from app.database import Database
+from app.i18n import channel_url, detect_initial_lang, render_welcome, t
+
+logger = logging.getLogger(__name__)
+
+ALLOWED_IMAGE_MIMES = {"image/jpeg", "image/png", "image/webp"}
+
+
+@dataclass
+class SubscriptionCheckResult:
+    all_subscribed: bool
+    missing_channels: List[str]
+    error_channel: Optional[str] = None
+    error_detail: Optional[str] = None
+
+
+class MarathonBotService:
+    def __init__(self, bot: telebot.TeleBot, db: Database, settings: Settings):
+        self.bot = bot
+        self.db = db
+        self.settings = settings
+        self._invite_locks: Dict[int, threading.Lock] = {}
+        self._locks_guard = threading.Lock()
+
+    def _get_user_lock(self, user_id: int) -> threading.Lock:
+        with self._locks_guard:
+            if user_id not in self._invite_locks:
+                self._invite_locks[user_id] = threading.Lock()
+            return self._invite_locks[user_id]
+
+    def notify_admins(self, text: str, reply_markup=None) -> None:
+        for admin_id in self.settings.admin_ids:
+            try:
+                self.bot.send_message(
+                    admin_id, text, parse_mode="HTML", reply_markup=reply_markup
+                )
+            except Exception as exc:
+                logger.warning("Failed to notify admin %s: %s", admin_id, exc)
+
+    def build_main_keyboard(
+        self, lang: str, missing_channels: Optional[List[str]] = None, invite_link: Optional[str] = None
+    ) -> types.InlineKeyboardMarkup:
+        markup = types.InlineKeyboardMarkup()
+
+        if invite_link:
+            markup.row(
+                types.InlineKeyboardButton(t("btn_join_group", lang), url=invite_link)
+            )
+            markup.row(
+                types.InlineKeyboardButton(t("btn_switch_lang", lang), callback_data="toggle_lang")
+            )
+            return markup
+
+        channels_to_show = missing_channels if missing_channels is not None else self.settings.required_channels
+        for ch in channels_to_show:
+            label = f"📲 {ch}"
+            markup.row(types.InlineKeyboardButton(label, url=channel_url(ch)))
+
+        if self.settings.repost_post_url:
+            markup.row(
+                types.InlineKeyboardButton(
+                    t("btn_post", lang), url=self.settings.repost_post_url
+                )
+            )
+
+        markup.row(
+            types.InlineKeyboardButton(t("btn_check_subs", lang), callback_data="check_subs")
+        )
+        markup.row(
+            types.InlineKeyboardButton(t("btn_how_repost", lang), callback_data="how_repost"),
+            types.InlineKeyboardButton(t("btn_switch_lang", lang), callback_data="toggle_lang"),
+        )
+        return markup
+
+    def check_subscriptions(self, user_id: int) -> SubscriptionCheckResult:
+        missing: List[str] = []
+        for ch in self.settings.required_channels:
+            try:
+                member = self.bot.get_chat_member(ch, user_id)
+                status = getattr(member, "status", "")
+                is_member = status in ("member", "administrator", "creator") or (
+                    status == "restricted" and bool(getattr(member, "is_member", False))
+                )
+                if not is_member:
+                    missing.append(ch)
+            except ApiTelegramException as exc:
+                logger.error("Telegram error checking channel %s for user %s: %s", ch, user_id, exc)
+                self.notify_admins(
+                    f"⚠️ <b>Channel permission error:</b> Bot could not check subscriber list in "
+                    f"<code>{html.escape(ch)}</code>.\nMake sure the bot is added as an <b>Administrator</b> there.\n"
+                    f"Error: <code>{html.escape(str(exc))}</code>"
+                )
+                return SubscriptionCheckResult(
+                    all_subscribed=False,
+                    missing_channels=[ch],
+                    error_channel=ch,
+                    error_detail=str(exc),
+                )
+            except Exception as exc:
+                logger.exception("Unexpected error checking channel %s: %s", ch, exc)
+                return SubscriptionCheckResult(
+                    all_subscribed=False,
+                    missing_channels=[ch],
+                    error_channel=ch,
+                    error_detail=str(exc),
+                )
+
+        all_ok = len(missing) == 0
+        self.db.set_subscription_verified(user_id, all_ok)
+        return SubscriptionCheckResult(all_subscribed=all_ok, missing_channels=missing)
+
+    def try_issue_invite_link(self, user_id: int) -> Tuple[bool, Optional[str], Optional[SubscriptionCheckResult]]:
+        """
+        Verifies both conditions (live subscription check + DB repost_verified).
+        If both pass, atomically creates (or returns existing) 1-user group invite link.
+        Returns (issued_ok, invite_link, sub_result).
+        """
+        lock = self._get_user_lock(user_id)
+        with lock:
+            user = self.db.get_user(user_id)
+            if not user:
+                return False, None, None
+
+            if user.get("invite_link"):
+                return True, str(user["invite_link"]), None
+
+            if not user.get("repost_verified"):
+                return False, None, None
+
+            sub_res = self.check_subscriptions(user_id)
+            if not sub_res.all_subscribed:
+                return False, None, sub_res
+
+            # Re-fetch inside lock to ensure idempotency
+            user = self.db.get_user(user_id)
+            if user and user.get("invite_link"):
+                return True, str(user["invite_link"]), sub_res
+
+            uname = (user.get("username") or "") if user else ""
+            link_label = f"sat26_{user_id}_{uname}".strip("_")[:32]
+            try:
+                created = self.bot.create_chat_invite_link(
+                    chat_id=self.settings.marathon_group_id,
+                    name=link_label,
+                    member_limit=1,
+                )
+                saved_link = self.db.save_invite_link_if_absent(user_id, created.invite_link)
+                if saved_link != created.invite_link:
+                    # Another worker raced; revoke redundant link
+                    try:
+                        self.bot.revoke_chat_invite_link(
+                            self.settings.marathon_group_id, created.invite_link
+                        )
+                    except Exception:
+                        pass
+                logger.info("Issued 1-user invite link for user_id=%s", user_id)
+                return True, saved_link, sub_res
+            except Exception as exc:
+                logger.error(
+                    "Failed to create invite link in group %s for user %s: %s",
+                    self.settings.marathon_group_id,
+                    user_id,
+                    exc,
+                )
+                self.notify_admins(
+                    f"🚨 <b>Group Invite Link Error!</b>\n"
+                    f"Could not create a 1-user invite link in group <code>{self.settings.marathon_group_id}</code> "
+                    f"for user <code>{user_id}</code>.\n"
+                    f"Ensure the bot is an <b>Administrator</b> in the marathon group with "
+                    f"<b>Invite Users via Link</b> enabled!\n"
+                    f"Error: <code>{html.escape(str(exc))}</code>"
+                )
+                return False, None, sub_res
+
+    def send_invite_message(self, chat_id: int, lang: str, invite_link: str) -> None:
+        markup = types.InlineKeyboardMarkup()
+        markup.row(types.InlineKeyboardButton(t("btn_join_group", lang), url=invite_link))
+        self.bot.send_message(
+            chat_id,
+            t("invite_ready", lang, link=html.escape(invite_link)),
+            parse_mode="HTML",
+            reply_markup=markup,
+            disable_web_page_preview=True,
+        )
+
+
+def register_handlers(bot: telebot.TeleBot, service: MarathonBotService) -> None:
+    db = service.db
+    settings = service.settings
+
+    def _ensure_user(tg_user: types.User) -> dict:
+        default_lang = detect_initial_lang(getattr(tg_user, "language_code", None))
+        return db.upsert_user(
+            user_id=tg_user.id,
+            username=tg_user.username,
+            first_name=tg_user.first_name,
+            last_name=tg_user.last_name,
+            default_lang=default_lang,
+        )
+
+    @bot.message_handler(commands=["start", "status", "help"], chat_types=["private"])
+    def cmd_start(message: types.Message) -> None:
+        user = _ensure_user(message.from_user)
+        lang = user["lang"]
+        invite_link = user.get("invite_link")
+
+        welcome_html = render_welcome(
+            lang=lang,
+            first_name=message.from_user.first_name,
+            channels=settings.required_channels,
+            sub_ok=bool(user.get("subscribed_verified")),
+            repost_ok=bool(user.get("repost_verified")),
+            has_link=bool(invite_link),
+        )
+        markup = service.build_main_keyboard(lang=lang, invite_link=invite_link)
+        bot.send_message(
+            message.chat.id,
+            welcome_html,
+            parse_mode="HTML",
+            reply_markup=markup,
+            disable_web_page_preview=True,
+        )
+        if invite_link:
+            service.send_invite_message(message.chat.id, lang, invite_link)
+
+    @bot.message_handler(commands=["stats", "admin"], chat_types=["private"])
+    def cmd_stats(message: types.Message) -> None:
+        if message.from_user.id not in settings.admin_ids:
+            return
+        stats = db.get_stats()
+        text = (
+            "📊 <b>SAT Marathon Bot — Live Stats</b>\n\n"
+            f"👥 Total users started: <b>{stats['total_users']}</b>\n"
+            f"📢 Subscriptions verified: <b>{stats['subscribed_verified']}</b>\n"
+            f"📸 Reposts verified: <b>{stats['repost_verified']}</b>\n"
+            f"⏳ Pending Gemini queue: <b>{stats['pending_queue']}</b>\n"
+            f"🔗 1-user invite links issued: <b>{stats['links_issued']}</b>\n"
+            f"✅ Joined marathon group: <b>{stats['joined_group']}</b>\n\n"
+            "<b>Admin commands:</b>\n"
+            "• <code>/approve &lt;user_id&gt;</code> — manually approve user's repost\n"
+            "• <code>/broadcast &lt;text&gt;</code> — send announcement to all users"
+        )
+        bot.send_message(message.chat.id, text, parse_mode="HTML")
+
+    @bot.message_handler(commands=["approve"], chat_types=["private"])
+    def cmd_approve(message: types.Message) -> None:
+        if message.from_user.id not in settings.admin_ids:
+            return
+        parts = (message.text or "").split()
+        if len(parts) < 2 or not parts[1].isdigit():
+            bot.reply_to(message, "Usage: /approve <telegram_user_id>")
+            return
+        target_id = int(parts[1])
+        target_user = db.get_user(target_id)
+        if not target_user:
+            bot.reply_to(message, f"User {target_id} not found in database.")
+            return
+
+        db.set_repost_verified(target_id, True)
+        db.set_manual_review_requested(target_id, False)
+        lang = target_user["lang"]
+
+        issued, link, sub_res = service.try_issue_invite_link(target_id)
+        if issued and link:
+            service.send_invite_message(target_id, lang, link)
+            bot.reply_to(message, f"✅ Approved user {target_id} and sent their 1-user invite link!")
+        elif sub_res and not sub_res.all_subscribed:
+            missing_html = ", ".join(
+                f'<a href="{channel_url(c)}">{html.escape(c)}</a>' for c in sub_res.missing_channels
+            )
+            markup = service.build_main_keyboard(lang=lang, missing_channels=sub_res.missing_channels)
+            bot.send_message(
+                target_id,
+                t("repost_approved_need_subs", lang, missing=missing_html),
+                parse_mode="HTML",
+                reply_markup=markup,
+                disable_web_page_preview=True,
+            )
+            bot.reply_to(
+                message,
+                f"✅ Repost marked verified for {target_id}. Prompted them to finish subscribing to: {', '.join(sub_res.missing_channels)}.",
+            )
+        else:
+            bot.send_message(target_id, t("invite_creation_failed", lang), parse_mode="HTML")
+            bot.reply_to(
+                message,
+                f"⚠️ Repost marked verified for {target_id}, but creating group invite link failed (check bot admin rights in group).",
+            )
+
+    @bot.message_handler(commands=["broadcast"], chat_types=["private"])
+    def cmd_broadcast(message: types.Message) -> None:
+        if message.from_user.id not in settings.admin_ids:
+            return
+        payload = (message.text or "").partition(" ")[2].strip()
+        if not payload:
+            bot.reply_to(message, "Usage: /broadcast <announcement message>")
+            return
+        user_ids = db.get_all_user_ids()
+        sent = 0
+        failed = 0
+        for uid in user_ids:
+            try:
+                bot.send_message(uid, payload, parse_mode="HTML")
+                sent += 1
+            except Exception:
+                failed += 1
+        bot.reply_to(message, f"📣 Broadcast complete: sent={sent}, failed={failed}")
+
+    @bot.callback_query_handler(func=lambda call: True)
+    def handle_callbacks(call: types.CallbackQuery) -> None:
+        data = call.data or ""
+        user = _ensure_user(call.from_user)
+        lang = user["lang"]
+
+        if data == "toggle_lang":
+            new_lang = "en" if lang == "ru" else "ru"
+            db.set_user_lang(user["user_id"], new_lang)
+            invite_link = user.get("invite_link")
+            welcome_html = render_welcome(
+                lang=new_lang,
+                first_name=call.from_user.first_name,
+                channels=settings.required_channels,
+                sub_ok=bool(user.get("subscribed_verified")),
+                repost_ok=bool(user.get("repost_verified")),
+                has_link=bool(invite_link),
+            )
+            markup = service.build_main_keyboard(lang=new_lang, invite_link=invite_link)
+            try:
+                bot.edit_message_text(
+                    welcome_html,
+                    chat_id=call.message.chat.id,
+                    message_id=call.message.message_id,
+                    parse_mode="HTML",
+                    reply_markup=markup,
+                    disable_web_page_preview=True,
+                )
+            except Exception:
+                bot.send_message(
+                    call.message.chat.id,
+                    welcome_html,
+                    parse_mode="HTML",
+                    reply_markup=markup,
+                    disable_web_page_preview=True,
+                )
+            bot.answer_callback_query(call.id)
+            return
+
+        if data == "how_repost":
+            markup = types.InlineKeyboardMarkup()
+            if settings.repost_post_url:
+                markup.row(
+                    types.InlineKeyboardButton(
+                        t("btn_post", lang), url=settings.repost_post_url
+                    )
+                )
+            bot.send_message(
+                call.message.chat.id,
+                t("how_repost", lang),
+                parse_mode="HTML",
+                reply_markup=markup,
+            )
+            bot.answer_callback_query(call.id)
+            return
+
+        if data == "check_subs":
+            bot.answer_callback_query(call.id)
+            if user.get("invite_link"):
+                service.send_invite_message(call.message.chat.id, lang, str(user["invite_link"]))
+                return
+
+            sub_res = service.check_subscriptions(user["user_id"])
+            if sub_res.error_channel:
+                bot.send_message(
+                    call.message.chat.id,
+                    t("subs_error", lang, channel=html.escape(sub_res.error_channel)),
+                    parse_mode="HTML",
+                )
+                return
+
+            if not sub_res.all_subscribed:
+                missing_html = ", ".join(
+                    f'<a href="{channel_url(c)}">{html.escape(c)}</a>'
+                    for c in sub_res.missing_channels
+                )
+                markup = service.build_main_keyboard(
+                    lang=lang, missing_channels=sub_res.missing_channels
+                )
+                bot.send_message(
+                    call.message.chat.id,
+                    t("subs_missing", lang, missing=missing_html),
+                    parse_mode="HTML",
+                    reply_markup=markup,
+                    disable_web_page_preview=True,
+                )
+                return
+
+            # Subscriptions passed! Check if repost is ALSO already verified:
+            fresh_user = db.get_user(user["user_id"]) or user
+            if fresh_user.get("repost_verified"):
+                issued, link, _ = service.try_issue_invite_link(user["user_id"])
+                if issued and link:
+                    service.send_invite_message(call.message.chat.id, lang, link)
+                else:
+                    bot.send_message(
+                        call.message.chat.id,
+                        t("invite_creation_failed", lang),
+                        parse_mode="HTML",
+                    )
+            else:
+                markup = types.InlineKeyboardMarkup()
+                if settings.repost_post_url:
+                    markup.row(
+                        types.InlineKeyboardButton(
+                            t("btn_post", lang), url=settings.repost_post_url
+                        )
+                    )
+                markup.row(
+                    types.InlineKeyboardButton(
+                        t("btn_how_repost", lang), callback_data="how_repost"
+                    )
+                )
+                bot.send_message(
+                    call.message.chat.id,
+                    t("subs_ok_need_repost", lang),
+                    parse_mode="HTML",
+                    reply_markup=markup,
+                )
+            return
+
+        if data == "manual_review":
+            if not settings.admin_ids:
+                bot.answer_callback_query(call.id)
+                return
+            if user.get("manual_review_requested"):
+                bot.answer_callback_query(call.id, t("manual_review_already_sent", lang), show_alert=True)
+                return
+            latest = db.get_latest_screenshot_for_user(user["user_id"])
+            if not latest:
+                bot.answer_callback_query(call.id)
+                return
+
+            db.set_manual_review_requested(user["user_id"], True)
+            adm_markup = types.InlineKeyboardMarkup()
+            adm_markup.row(
+                types.InlineKeyboardButton(
+                    "✅ Approve", callback_data=f"adm_app:{user['user_id']}"
+                ),
+                types.InlineKeyboardButton(
+                    "❌ Reject", callback_data=f"adm_rej:{user['user_id']}"
+                ),
+            )
+            uname_display = f"@{user['username']}" if user.get("username") else "no username"
+            caption = (
+                f"🙋 <b>Manual Repost Review Request</b>\n"
+                f"User: <b>{html.escape(user.get('first_name') or '')}</b> ({html.escape(uname_display)})\n"
+                f"ID: <code>{user['user_id']}</code>\n"
+                f"Last AI note: <i>{html.escape(latest.get('rejection_reason') or 'N/A')}</i>"
+            )
+            for admin_id in settings.admin_ids:
+                try:
+                    bot.send_photo(
+                        admin_id,
+                        latest["telegram_file_id"],
+                        caption=caption,
+                        parse_mode="HTML",
+                        reply_markup=adm_markup,
+                    )
+                except Exception:
+                    try:
+                        bot.send_document(
+                            admin_id,
+                            latest["telegram_file_id"],
+                            caption=caption,
+                            parse_mode="HTML",
+                            reply_markup=adm_markup,
+                        )
+                    except Exception as exc:
+                        logger.warning("Failed sending manual review media to admin %s: %s", admin_id, exc)
+
+            bot.answer_callback_query(call.id)
+            bot.send_message(call.message.chat.id, t("manual_review_sent", lang), parse_mode="HTML")
+            return
+
+        if data.startswith(("adm_app:", "adm_rej:")):
+            if call.from_user.id not in settings.admin_ids:
+                bot.answer_callback_query(call.id, "Unauthorized", show_alert=True)
+                return
+            action, _, raw_uid = data.partition(":")
+            if not raw_uid.isdigit():
+                bot.answer_callback_query(call.id)
+                return
+            target_id = int(raw_uid)
+            target_user = db.get_user(target_id)
+            if not target_user:
+                bot.answer_callback_query(call.id, "User not found")
+                return
+            target_lang = target_user["lang"]
+            db.set_manual_review_requested(target_id, False)
+
+            if action == "adm_app":
+                db.set_repost_verified(target_id, True)
+                issued, link, sub_res = service.try_issue_invite_link(target_id)
+                if issued and link:
+                    service.send_invite_message(target_id, target_lang, link)
+                    status_note = "✅ Approved & 1-user link sent!"
+                elif sub_res and not sub_res.all_subscribed:
+                    missing_html = ", ".join(
+                        f'<a href="{channel_url(c)}">{html.escape(c)}</a>'
+                        for c in sub_res.missing_channels
+                    )
+                    markup = service.build_main_keyboard(
+                        lang=target_lang, missing_channels=sub_res.missing_channels
+                    )
+                    bot.send_message(
+                        target_id,
+                        t("repost_approved_need_subs", target_lang, missing=missing_html),
+                        parse_mode="HTML",
+                        reply_markup=markup,
+                        disable_web_page_preview=True,
+                    )
+                    status_note = "✅ Repost approved (waiting on user channel subscription)."
+                else:
+                    bot.send_message(
+                        target_id, t("invite_creation_failed", target_lang), parse_mode="HTML"
+                    )
+                    status_note = "⚠️ Approved, but group link creation failed (check bot permissions)."
+            else:
+                bot.send_message(
+                    target_id, t("manual_rejected_by_admin", target_lang), parse_mode="HTML"
+                )
+                status_note = "❌ Rejected by admin."
+
+            bot.answer_callback_query(call.id, status_note)
+            try:
+                bot.edit_message_reply_markup(
+                    chat_id=call.message.chat.id,
+                    message_id=call.message.message_id,
+                    reply_markup=None,
+                )
+            except Exception:
+                pass
+            bot.send_message(call.message.chat.id, f"User <code>{target_id}</code>: {status_note}", parse_mode="HTML")
+            return
+
+        bot.answer_callback_query(call.id)
+
+    @bot.message_handler(content_types=["photo", "document"], chat_types=["private"])
+    def handle_screenshot(message: types.Message) -> None:
+        user = _ensure_user(message.from_user)
+        user_id = user["user_id"]
+        lang = user["lang"]
+
+        if user.get("invite_link"):
+            service.send_invite_message(message.chat.id, lang, str(user["invite_link"]))
+            return
+
+        if user.get("repost_verified"):
+            bot.reply_to(message, t("screenshot_already_verified", lang), parse_mode="HTML")
+            return
+
+        if db.has_active_screenshot(user_id):
+            bot.reply_to(message, t("screenshot_already_pending", lang), parse_mode="HTML")
+            return
+
+        file_id: Optional[str] = None
+        file_unique_id: Optional[str] = None
+        mime_type = "image/jpeg"
+
+        if message.content_type == "photo" and message.photo:
+            best_photo = message.photo[-1]
+            file_id = best_photo.file_id
+            file_unique_id = best_photo.file_unique_id
+            mime_type = "image/jpeg"
+        elif message.content_type == "document" and message.document:
+            doc_mime = (message.document.mime_type or "").lower()
+            if doc_mime not in ALLOWED_IMAGE_MIMES:
+                bot.reply_to(message, t("not_an_image", lang), parse_mode="HTML")
+                return
+            file_id = message.document.file_id
+            file_unique_id = message.document.file_unique_id
+            mime_type = doc_mime
+
+        if not file_id:
+            bot.reply_to(message, t("not_an_image", lang), parse_mode="HTML")
+            return
+
+        try:
+            file_info = bot.get_file(file_id)
+            image_bytes = bot.download_file(file_info.file_path)
+        except Exception as exc:
+            logger.exception("Failed downloading screenshot from Telegram: %s", exc)
+            bot.reply_to(message, t("repost_check_error", lang), parse_mode="HTML")
+            return
+
+        sha256_hash = hashlib.sha256(image_bytes).hexdigest()
+        if db.is_duplicate_screenshot_from_other_user(user_id, sha256_hash, file_unique_id):
+            bot.reply_to(message, t("screenshot_duplicate", lang), parse_mode="HTML")
+            return
+
+        image_b64 = base64.b64encode(image_bytes).decode("utf-8")
+        db.enqueue_screenshot(
+            user_id=user_id,
+            telegram_file_id=file_id,
+            file_unique_id=file_unique_id,
+            sha256_hash=sha256_hash,
+            mime_type=mime_type,
+            image_b64=image_b64,
+        )
+        bot.reply_to(message, t("screenshot_queued", lang), parse_mode="HTML")
+
+    @bot.message_handler(content_types=["new_chat_members"])
+    def handle_group_join(message: types.Message) -> None:
+        if message.chat.id != settings.marathon_group_id:
+            return
+        for member in message.new_chat_members or []:
+            db.mark_joined_group(member.id)
+
+    @bot.chat_member_handler()
+    def handle_chat_member_update(update: types.ChatMemberUpdated) -> None:
+        if update.chat.id != settings.marathon_group_id:
+            return
+        new_status = getattr(update.new_chat_member, "status", "")
+        if new_status in ("member", "administrator", "creator"):
+            db.mark_joined_group(update.new_chat_member.user.id)
+
+    @bot.message_handler(content_types=["text"], chat_types=["private"])
+    def handle_text_fallback(message: types.Message) -> None:
+        user = _ensure_user(message.from_user)
+        lang = user["lang"]
+        if user.get("invite_link"):
+            service.send_invite_message(message.chat.id, lang, str(user["invite_link"]))
+            return
+        bot.reply_to(message, t("text_fallback", lang), parse_mode="HTML")

@@ -1,0 +1,234 @@
+import os
+import tempfile
+import unittest
+from types import SimpleNamespace
+from unittest.mock import MagicMock, patch
+
+from fastapi.testclient import TestClient
+
+from app.bot_handlers import MarathonBotService
+from app.config import Settings
+from app.database import Database
+from app.server import create_app
+from app.verifier import RepostVerificationResult
+from app.worker import ScreenshotVerificationWorker
+
+
+class TestMarathonBotFlow(unittest.TestCase):
+    def setUp(self):
+        self.tmp_dir = tempfile.TemporaryDirectory()
+        self.db_path = os.path.join(self.tmp_dir.name, "test_marathon.db")
+        self.db = Database(sqlite_path=self.db_path)
+        self.db.init_db()
+
+        self.settings = Settings(
+            telegram_bot_token="123456:TEST_TOKEN",
+            gemini_api_key="TEST_GEMINI_KEY",
+            marathon_group_id=-100999888777,
+            required_channels=["@yourSATbuddy", "@upswithaltair"],
+            repost_post_url="https://t.me/upswithaltair/10",
+            check_interval_seconds=10,
+            admin_ids=[999],
+            db_path=self.db_path,
+        )
+
+        self.bot = MagicMock()
+        self.verifier = MagicMock()
+        self.service = MarathonBotService(bot=self.bot, db=self.db, settings=self.settings)
+        self.worker = ScreenshotVerificationWorker(
+            db=self.db,
+            verifier=self.verifier,
+            service=self.service,
+            settings=self.settings,
+        )
+
+    def tearDown(self):
+        self.tmp_dir.cleanup()
+
+    def test_subscribe_first_then_gemini_worker_issues_single_use_link(self):
+        user_id = 1001
+        self.db.upsert_user(user_id, "student1", "Aigerim", None, default_lang="ru")
+
+        # Mock user subscribed to both channels
+        self.bot.get_chat_member.side_effect = lambda ch, uid: SimpleNamespace(status="member")
+        self.bot.create_chat_invite_link.return_value = SimpleNamespace(
+            invite_link="https://t.me/+uniqueOneUserLink1"
+        )
+
+        sub_res = self.service.check_subscriptions(user_id)
+        self.assertTrue(sub_res.all_subscribed)
+        self.assertEqual(sub_res.missing_channels, [])
+
+        # Enqueue screenshot
+        self.db.enqueue_screenshot(
+            user_id=user_id,
+            telegram_file_id="file_1",
+            file_unique_id="uniq_1",
+            sha256_hash="hash_abc",
+            mime_type="image/jpeg",
+            image_b64="ZmFrZV9pbWFnZQ==",
+        )
+
+        # Gemini approves
+        self.verifier.verify_screenshot.return_value = RepostVerificationResult(
+            is_valid_repost=True,
+            confidence=0.97,
+            detected_share_type="telegram_story",
+            reason_ru="Репост в сторис подтверждён.",
+            reason_en="Story repost verified.",
+        )
+
+        processed = self.worker.process_batch()
+        self.assertEqual(processed, 1)
+
+        # Invite link created with member_limit=1
+        self.bot.create_chat_invite_link.assert_called_once_with(
+            chat_id=-100999888777,
+            name="sat26_1001_student1",
+            member_limit=1,
+        )
+
+        user = self.db.get_user(user_id)
+        self.assertEqual(user["repost_verified"], 1)
+        self.assertEqual(user["subscribed_verified"], 1)
+        self.assertEqual(user["invite_link"], "https://t.me/+uniqueOneUserLink1")
+
+        # Calling try_issue_invite_link again MUST NOT create a second invite link
+        issued2, link2, _ = self.service.try_issue_invite_link(user_id)
+        self.assertTrue(issued2)
+        self.assertEqual(link2, "https://t.me/+uniqueOneUserLink1")
+        self.assertEqual(self.bot.create_chat_invite_link.call_count, 1)
+
+    def test_repost_first_then_missing_channel_blocks_until_subscribed(self):
+        user_id = 2002
+        self.db.upsert_user(user_id, "student2", "Nurlan", None, default_lang="en")
+
+        # Subscribed to @yourSATbuddy, NOT subscribed to @upswithaltair
+        def mock_member(ch, uid):
+            if ch == "@yourSATbuddy":
+                return SimpleNamespace(status="member")
+            return SimpleNamespace(status="left")
+
+        self.bot.get_chat_member.side_effect = mock_member
+
+        self.db.enqueue_screenshot(
+            user_id=user_id,
+            telegram_file_id="file_2",
+            file_unique_id="uniq_2",
+            sha256_hash="hash_def",
+            mime_type="image/png",
+            image_b64="ZmFrZV9pbWFnZTI=",
+        )
+        self.verifier.verify_screenshot.return_value = RepostVerificationResult(
+            is_valid_repost=True,
+            confidence=0.95,
+            detected_share_type="instagram_story",
+            reason_ru="Ок",
+            reason_en="Valid Instagram story repost.",
+        )
+
+        self.worker.process_batch()
+
+        # Repost is verified, but invite link NOT created yet because @upswithaltair is missing
+        self.bot.create_chat_invite_link.assert_not_called()
+        user = self.db.get_user(user_id)
+        self.assertEqual(user["repost_verified"], 1)
+        self.assertIsNone(user["invite_link"])
+
+        # Now user subscribes to @upswithaltair too
+        self.bot.get_chat_member.side_effect = lambda ch, uid: SimpleNamespace(status="member")
+        self.bot.create_chat_invite_link.return_value = SimpleNamespace(
+            invite_link="https://t.me/+uniqueOneUserLink2"
+        )
+        issued, link, sub_res = self.service.try_issue_invite_link(user_id)
+        self.assertTrue(issued)
+        self.assertTrue(sub_res.all_subscribed)
+        self.assertEqual(link, "https://t.me/+uniqueOneUserLink2")
+        self.bot.create_chat_invite_link.assert_called_once()
+
+    def test_duplicate_screenshot_detection_across_users(self):
+        self.db.upsert_user(3001, "u1", "One", None)
+        self.db.upsert_user(3002, "u2", "Two", None)
+
+        self.db.enqueue_screenshot(
+            user_id=3001,
+            telegram_file_id="f1",
+            file_unique_id="u_same",
+            sha256_hash="same_sha256",
+            mime_type="image/jpeg",
+            image_b64="abc",
+        )
+
+        # Different user submitting same hash or unique_id is flagged
+        self.assertTrue(
+            self.db.is_duplicate_screenshot_from_other_user(3002, "same_sha256", "other_uid")
+        )
+        self.assertTrue(
+            self.db.is_duplicate_screenshot_from_other_user(3002, "other_hash", "u_same")
+        )
+        # Same user is not flagged as "other user"
+        self.assertFalse(
+            self.db.is_duplicate_screenshot_from_other_user(3001, "same_sha256", "u_same")
+        )
+
+    def test_rejected_screenshot_increments_failed_attempts(self):
+        user_id = 4001
+        self.db.upsert_user(user_id, "u4", "Dana", None, default_lang="ru")
+        self.db.enqueue_screenshot(
+            user_id=user_id,
+            telegram_file_id="f4",
+            file_unique_id="uniq_4",
+            sha256_hash="hash_4",
+            mime_type="image/jpeg",
+            image_b64="abc",
+        )
+        self.verifier.verify_screenshot.return_value = RepostVerificationResult(
+            is_valid_repost=False,
+            confidence=0.99,
+            detected_share_type="not_shared_original_channel",
+            reason_ru="Это просто скриншот канала, а не репост в сторис.",
+            reason_en="This is just a screenshot of the channel, not a story repost.",
+        )
+
+        self.worker.process_batch()
+        user = self.db.get_user(user_id)
+        self.assertEqual(user["repost_verified"], 0)
+        self.assertEqual(user["failed_attempts"], 1)
+        self.assertIsNone(user["invite_link"])
+
+    @patch("app.server.telebot.TeleBot")
+    def test_fastapi_health_and_webhook_secret_auth(self, mock_telebot_cls):
+        mock_bot_instance = MagicMock()
+        mock_telebot_cls.return_value = mock_bot_instance
+
+        webhook_settings = Settings(
+            telegram_bot_token="123456:TEST_TOKEN",
+            gemini_api_key="TEST_GEMINI_KEY",
+            marathon_group_id=-100999888777,
+            webhook_url="https://satmarathon.onrender.com",
+            webhook_secret="supersecret123",
+            db_path=self.db_path,
+        )
+        fastapi_app = create_app(webhook_settings)
+        with TestClient(fastapi_app) as client:
+            resp = client.get("/health")
+            self.assertEqual(resp.status_code, 200)
+            self.assertEqual(resp.json()["mode"], "webhook")
+            self.assertTrue(resp.json()["worker_alive"])
+
+            # Unauthorized webhook request rejected with 403
+            bad_resp = client.post("/webhook", json={"update_id": 1})
+            self.assertEqual(bad_resp.status_code, 403)
+
+            # Authorized webhook request accepted
+            ok_resp = client.post(
+                "/webhook",
+                headers={"X-Telegram-Bot-Api-Secret-Token": "supersecret123"},
+                json={"update_id": 1},
+            )
+            self.assertEqual(ok_resp.status_code, 200)
+            self.assertEqual(ok_resp.json(), {"ok": True})
+
+
+if __name__ == "__main__":
+    unittest.main()
