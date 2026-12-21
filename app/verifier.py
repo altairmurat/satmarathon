@@ -143,6 +143,7 @@ class GeminiRepostVerifier:
                         "schema": RepostVerificationResult.model_json_schema(),
                     },
                     store=False,
+                    timeout=25.0,
                 )
 
                 if not interaction.output_text:

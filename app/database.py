@@ -1,7 +1,7 @@
 import sqlite3
 import threading
 from contextlib import contextmanager
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from typing import Any, Dict, List, Optional
 
 try:
@@ -424,29 +424,56 @@ class Database:
             return self._fetchone(cur)
 
     def claim_pending_screenshots(self, limit: int = 5) -> List[Dict[str, Any]]:
-        """Atomically claims up to `limit` pending screenshots for the background Gemini worker."""
+        """
+        Recovers stale 'processing' rows (>2 min old, e.g. from killed container during redeploy)
+        and atomically claims up to `limit` pending screenshots.
+        """
+        now = utc_now_iso()
+        stale_cutoff = (datetime.now(timezone.utc) - timedelta(minutes=2)).isoformat()
         with self.connection() as conn:
             cur = conn.cursor()
             cur.execute(
                 self._sql(
+                    """
+                    UPDATE screenshots
+                    SET status = 'pending'
+                    WHERE status = 'processing'
+                      AND (checked_at IS NULL OR checked_at < ?)
+                    """
+                ),
+                (stale_cutoff,),
+            )
+            if self.is_postgres:
+                cur.execute(
+                    """
+                    SELECT id, user_id, telegram_file_id, mime_type, image_b64, retry_count
+                    FROM screenshots
+                    WHERE status = 'pending'
+                    ORDER BY id ASC
+                    LIMIT %s
+                    FOR UPDATE SKIP LOCKED
+                    """,
+                    (limit,),
+                )
+            else:
+                cur.execute(
                     """
                     SELECT id, user_id, telegram_file_id, mime_type, image_b64, retry_count
                     FROM screenshots
                     WHERE status = 'pending'
                     ORDER BY id ASC
                     LIMIT ?
-                    """
-                ),
-                (limit,),
-            )
+                    """,
+                    (limit,),
+                )
             rows = self._fetchall(cur)
             if not rows:
                 return []
             ids = [r["id"] for r in rows]
             placeholders = ",".join([self._ph] * len(ids))
             cur.execute(
-                f"UPDATE screenshots SET status = 'processing' WHERE id IN ({placeholders})",
-                tuple(ids),
+                f"UPDATE screenshots SET status = 'processing', checked_at = {self._ph} WHERE id IN ({placeholders})",
+                (now, *ids),
             )
             return rows
 
