@@ -237,21 +237,37 @@ class TestMarathonBotFlow(unittest.TestCase):
             self.assertIn("kk", variants, f"Missing 'kk' in {key}")
             self.assertIn("en", variants, f"Missing 'en' in {key}")
 
-    def test_get_users_since_filters_by_date_and_link_status(self):
-        self.db.upsert_user(5001, "recent_no_link", "Alikhan", None, default_lang="kk")
-        self.db.upsert_user(5002, "recent_with_link", "Madina", None, default_lang="ru")
-        self.db.save_invite_link_if_absent(5002, "https://t.me/+alreadyJoined")
-        self.db.upsert_user(5003, "old_user", "Old", None, default_lang="ru")
-        with self.db.connection() as conn:
-            conn.cursor().execute(
-                "UPDATE users SET created_at = '2026-12-15T00:00:00+00:00', updated_at = '2026-12-15T00:00:00+00:00' WHERE user_id = 5003"
-            )
+    def test_get_users_with_screenshot_error_filters_strictly_errored_users(self):
+        # 5001: sent photo and hit legacy 503 status='error'
+        self.db.upsert_user(5001, "errored_legacy", "Alikhan", None, default_lang="kk")
+        sid1 = self.db.enqueue_screenshot(5001, "f1", "u1", "h1", "image/jpeg", "abc")
+        self.db.requeue_or_fail_screenshot(sid1, "Error code: 503 - service_unavailable", max_retries=0)
 
-        all_since_dec20 = self.db.get_users_since("2026-12-20", only_without_link=False)
-        unlinked_since_dec20 = self.db.get_users_since("2026-12-20", only_without_link=True)
+        # 5002: sent photo and hit new AI technical error
+        self.db.upsert_user(5002, "errored_new", "Dana", None, default_lang="ru")
+        sid2 = self.db.enqueue_screenshot(5002, "f2", "u2", "h2", "image/jpeg", "def")
+        self.db.complete_screenshot_check(
+            sid2, approved=False, ai_verdict_json='{"error": true}', rejection_reason="AI technical error: 503"
+        )
 
-        self.assertEqual({u["user_id"] for u in all_since_dec20}, {5001, 5002})
-        self.assertEqual({u["user_id"] for u in unlinked_since_dec20}, {5001})
+        # 5003: merely started bot, never sent screenshot -> MUST NOT be included
+        self.db.upsert_user(5003, "no_screenshot", "Nurlan", None, default_lang="ru")
+
+        # 5004: sent photo, normal AI rejection (not an error) -> MUST NOT be included
+        self.db.upsert_user(5004, "normal_reject", "Aruzhan", None, default_lang="ru")
+        sid4 = self.db.enqueue_screenshot(5004, "f4", "u4", "h4", "image/jpeg", "ghi")
+        self.db.complete_screenshot_check(
+            sid4, approved=False, ai_verdict_json='{"is_valid_repost": false}', rejection_reason="Не виден сторис"
+        )
+
+        # 5005: had error earlier, then got invite link -> MUST NOT be included
+        self.db.upsert_user(5005, "already_linked", "Madina", None, default_lang="ru")
+        sid5 = self.db.enqueue_screenshot(5005, "f5", "u5", "h5", "image/jpeg", "jkl")
+        self.db.requeue_or_fail_screenshot(sid5, "Error code: 503", max_retries=0)
+        self.db.save_invite_link_if_absent(5005, "https://t.me/+gotLink")
+
+        errored = self.db.get_users_with_screenshot_error("2026-12-20")
+        self.assertEqual({u["user_id"] for u in errored}, {5001, 5002})
 
     @patch("app.server.telebot.TeleBot")
     def test_fastapi_health_and_webhook_secret_auth(self, mock_telebot_cls):

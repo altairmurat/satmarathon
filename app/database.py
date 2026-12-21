@@ -565,33 +565,37 @@ class Database:
             cur.execute("SELECT user_id FROM users")
             return [int(r["user_id"]) for r in self._fetchall(cur)]
 
-    def get_users_since(
-        self, since_iso: str = "2026-12-20", only_without_link: bool = False
+    def get_users_with_screenshot_error(
+        self, since_iso: str = "2026-12-20"
     ) -> List[Dict[str, Any]]:
-        """Returns users active on or after `since_iso` (ISO date prefix like '2026-12-20')."""
+        """
+        Returns users who experienced an image/AI verification error on or after `since_iso`
+        and have not yet been verified or received an invite link.
+        """
         with self.connection() as conn:
             cur = conn.cursor()
-            if only_without_link:
-                cur.execute(
-                    self._sql(
-                        """
-                        SELECT * FROM users
-                        WHERE (updated_at >= ? OR created_at >= ?)
-                          AND (invite_link IS NULL OR invite_link = '')
-                        ORDER BY updated_at DESC
-                        """
-                    ),
-                    (since_iso, since_iso),
-                )
-            else:
-                cur.execute(
-                    self._sql(
-                        """
-                        SELECT * FROM users
-                        WHERE (updated_at >= ? OR created_at >= ?)
-                        ORDER BY updated_at DESC
-                        """
-                    ),
-                    (since_iso, since_iso),
-                )
+            cur.execute(
+                self._sql(
+                    """
+                    SELECT * FROM users
+                    WHERE (invite_link IS NULL OR invite_link = '')
+                      AND repost_verified = 0
+                      AND EXISTS (
+                          SELECT 1 FROM screenshots s
+                          WHERE s.user_id = users.user_id
+                            AND s.created_at >= ?
+                            AND (
+                                s.status = 'error'
+                                OR s.ai_verdict_json = '{"error": true}'
+                                OR s.retry_count > 0
+                                OR s.rejection_reason LIKE '%Error code:%'
+                                OR s.rejection_reason LIKE '%AI technical error:%'
+                                OR s.rejection_reason LIKE '%service_unavailable%'
+                            )
+                      )
+                    ORDER BY updated_at DESC
+                    """
+                ),
+                (since_iso,),
+            )
             return self._fetchall(cur)

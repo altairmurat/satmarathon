@@ -318,7 +318,7 @@ def register_handlers(bot: telebot.TeleBot, service: MarathonBotService) -> None
 
     def _prompt_custom_broadcast_confirm(chat_id: int, admin_id: int) -> None:
         total_all = len(db.get_all_user_ids())
-        since_unlinked = len(db.get_users_since("2026-12-20", only_without_link=True))
+        errored_count = len(db.get_users_with_screenshot_error("2026-12-20"))
         kb = types.InlineKeyboardMarkup()
         if total_all > 0:
             kb.row(
@@ -327,11 +327,11 @@ def register_handlers(bot: telebot.TeleBot, service: MarathonBotService) -> None
                     callback_data="adm_custom_send:all",
                 )
             )
-        if since_unlinked > 0:
+        if errored_count > 0:
             kb.row(
                 types.InlineKeyboardButton(
-                    f"🎯 Только с 20 дек без ссылки ({since_unlinked} чел.)",
-                    callback_data="adm_custom_send:unlinked",
+                    f"⚠️ Только получившим Error при фото ({errored_count} чел.)",
+                    callback_data="adm_custom_send:errored",
                 )
             )
         kb.row(types.InlineKeyboardButton("✖️ Отмена", callback_data="adm_custom_cancel"))
@@ -426,8 +426,8 @@ def register_handlers(bot: telebot.TeleBot, service: MarathonBotService) -> None
         if message.from_user.id not in settings.admin_ids:
             return
         stats = db.get_stats()
-        since_unlinked = len(db.get_users_since("2026-12-20", only_without_link=True))
-        since_all = len(db.get_users_since("2026-12-20", only_without_link=False))
+        errored_users = db.get_users_with_screenshot_error("2026-12-20")
+        errored_count = len(errored_users)
         text = (
             "📊 <b>SAT Marathon Bot — Admin Panel</b>\n\n"
             f"👥 Total users started: <b>{stats['total_users']}</b>\n"
@@ -436,7 +436,7 @@ def register_handlers(bot: telebot.TeleBot, service: MarathonBotService) -> None
             f"⏳ Pending Gemini queue: <b>{stats['pending_queue']}</b>\n"
             f"🔗 1-user invite links issued: <b>{stats['links_issued']}</b>\n"
             f"✅ Joined marathon group: <b>{stats['joined_group']}</b>\n\n"
-            f"📅 <b>С 20 декабря:</b> всего <b>{since_all}</b> (без ссылки: <b>{since_unlinked}</b>)\n\n"
+            f"⚠️ <b>Получили Error при отправке фото (с 20 дек):</b> <b>{errored_count}</b>\n\n"
             "<b>Admin commands:</b>\n"
             "• <code>/sendMessage</code> — написать своё сообщение всем\n"
             "• <code>/approve &lt;user_id&gt;</code> — вручную одобрить репост"
@@ -444,20 +444,14 @@ def register_handlers(bot: telebot.TeleBot, service: MarathonBotService) -> None
         adm_kb = types.InlineKeyboardMarkup()
         adm_kb.row(
             types.InlineKeyboardButton(
+                f"🔄 «Попробуйте ещё раз» получившим Error ({errored_count})",
+                callback_data="adm_retry_ask:errored",
+            )
+        )
+        adm_kb.row(
+            types.InlineKeyboardButton(
                 "✍️ Написать своё сообщение всем (/sendMessage)",
                 callback_data="adm_compose_start",
-            )
-        )
-        adm_kb.row(
-            types.InlineKeyboardButton(
-                f"🔄 «Попробуйте ещё раз» без ссылки ({since_unlinked})",
-                callback_data="adm_retry_ask:unlinked",
-            )
-        )
-        adm_kb.row(
-            types.InlineKeyboardButton(
-                f"📣 «Попробуйте ещё раз» ВСЕМ с 20 дек ({since_all})",
-                callback_data="adm_retry_ask:all",
             )
         )
         bot.send_message(message.chat.id, text, parse_mode="HTML", reply_markup=adm_kb)
@@ -749,21 +743,14 @@ def register_handlers(bot: telebot.TeleBot, service: MarathonBotService) -> None
             if call.from_user.id not in settings.admin_ids:
                 bot.answer_callback_query(call.id, "Unauthorized", show_alert=True)
                 return
-            scope = data.partition(":")[2]
-            only_unlinked = scope == "unlinked"
-            targets = db.get_users_since("2026-12-20", only_without_link=only_unlinked)
+            targets = db.get_users_with_screenshot_error("2026-12-20")
             count = len(targets)
-            scope_desc = (
-                "активным с 20 декабря, кто <b>ещё НЕ получил ссылку</b>"
-                if only_unlinked
-                else "<b>ВСЕМ</b> пользователям с 20 декабря"
-            )
             confirm_kb = types.InlineKeyboardMarkup()
             if count > 0:
                 confirm_kb.row(
                     types.InlineKeyboardButton(
-                        f"✅ Отправить ({count} чел.)",
-                        callback_data=f"adm_retry_send:{scope}",
+                        f"✅ Отправить только им ({count} чел.)",
+                        callback_data="adm_retry_send:errored",
                     ),
                     types.InlineKeyboardButton("✖️ Отмена", callback_data="adm_retry_cancel"),
                 )
@@ -772,11 +759,21 @@ def register_handlers(bot: telebot.TeleBot, service: MarathonBotService) -> None
                     types.InlineKeyboardButton("✖️ Закрыть", callback_data="adm_retry_cancel")
                 )
 
+            sample_lines = []
+            for u in targets[:20]:
+                uname = f"@{u['username']}" if u.get("username") else f"id:{u['user_id']}"
+                sample_lines.append(html.escape(uname))
+            recipients_preview = (
+                ("\nПолучатели: " + ", ".join(sample_lines) + (" …" if count > 20 else ""))
+                if sample_lines
+                else ""
+            )
+
             preview_text = (
-                f"📨 <b>Подтверждение рассылки</b>\n\n"
-                f"Кому: {scope_desc}\n"
-                f"Количество получателей: <b>{count}</b>\n"
-                f"Язык: автоматически подстроится под язык каждого ученика (RU / KK / EN) + кнопки меню.\n\n"
+                f"📨 <b>Подтверждение рассылки по ошибкам фото</b>\n\n"
+                f"Кому: <b>только тем, кто получил Error при отправке скриншота</b> (с 20 декабря и ещё без ссылки)\n"
+                f"Найдено пользователей: <b>{count}</b>"
+                f"{recipients_preview}\n\n"
                 f"<b>Пример текста (RU):</b>\n{t('retry_broadcast', 'ru')}"
             )
             bot.answer_callback_query(call.id)
@@ -807,13 +804,11 @@ def register_handlers(bot: telebot.TeleBot, service: MarathonBotService) -> None
             if call.from_user.id not in settings.admin_ids:
                 bot.answer_callback_query(call.id, "Unauthorized", show_alert=True)
                 return
-            scope = data.partition(":")[2]
-            only_unlinked = scope == "unlinked"
-            targets = db.get_users_since("2026-12-20", only_without_link=only_unlinked)
+            targets = db.get_users_with_screenshot_error("2026-12-20")
             bot.answer_callback_query(call.id, f"Запущена рассылка ({len(targets)} чел.)...")
             try:
                 bot.edit_message_text(
-                    f"⏳ Отправляю сообщение <b>{len(targets)}</b> пользователям...",
+                    f"⏳ Отправляю сообщение <b>{len(targets)}</b> пользователям с ошибкой проверки фото...",
                     chat_id=call.message.chat.id,
                     message_id=call.message.message_id,
                     parse_mode="HTML",
@@ -829,10 +824,8 @@ def register_handlers(bot: telebot.TeleBot, service: MarathonBotService) -> None
                 for u in targets:
                     uid = int(u["user_id"])
                     u_lang = u.get("lang") or "ru"
-                    u_link = u.get("invite_link")
-                    if not u_link:
-                        db.set_manual_review_requested(uid, False)
-                    kb = service.build_main_keyboard(lang=u_lang, invite_link=u_link)
+                    db.set_manual_review_requested(uid, False)
+                    kb = service.build_main_keyboard(lang=u_lang, invite_link=None)
                     try:
                         bot.send_message(
                             uid,
@@ -848,7 +841,7 @@ def register_handlers(bot: telebot.TeleBot, service: MarathonBotService) -> None
                     bot.send_message(
                         admin_chat_id,
                         f"✅ <b>Рассылка завершена!</b>\n"
-                        f"Доставлено: <b>{sent}</b>\n"
+                        f"Доставлено пользователям с Error: <b>{sent}</b>\n"
                         f"Не доставлено (заблокировали бота): <b>{failed}</b>",
                         parse_mode="HTML",
                     )
@@ -896,10 +889,10 @@ def register_handlers(bot: telebot.TeleBot, service: MarathonBotService) -> None
                 return
 
             scope = data.partition(":")[2]
-            if scope == "unlinked":
+            if scope == "errored":
                 recipient_ids = [
                     int(u["user_id"])
-                    for u in db.get_users_since("2026-12-20", only_without_link=True)
+                    for u in db.get_users_with_screenshot_error("2026-12-20")
                 ]
             else:
                 recipient_ids = db.get_all_user_ids()
