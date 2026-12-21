@@ -44,7 +44,13 @@ def create_app(settings: Optional[Settings] = None) -> FastAPI:
     polling_thread: Optional[threading.Thread] = None
 
     def _run_polling() -> None:
-        allowed_updates = ["message", "callback_query", "chat_member"]
+        allowed_updates = [
+            "message",
+            "callback_query",
+            "chat_member",
+            "my_chat_member",
+            "channel_post",
+        ]
         while not polling_stop.is_set():
             try:
                 bot.infinity_polling(
@@ -70,7 +76,13 @@ def create_app(settings: Optional[Settings] = None) -> FastAPI:
             bot.set_webhook(
                 url=webhook_target,
                 secret_token=cfg.webhook_secret,
-                allowed_updates=["message", "callback_query", "chat_member"],
+                allowed_updates=[
+                    "message",
+                    "callback_query",
+                    "chat_member",
+                    "my_chat_member",
+                    "channel_post",
+                ],
             )
             logger.info("Configured Telegram webhook at %s", webhook_target)
         else:

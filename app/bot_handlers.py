@@ -151,39 +151,54 @@ class MarathonBotService:
 
             uname = (user.get("username") or "") if user else ""
             link_label = f"sat26_{user_id}_{uname}".strip("_")[:32]
-            try:
-                created = self.bot.create_chat_invite_link(
-                    chat_id=self.settings.marathon_group_id,
-                    name=link_label,
-                    member_limit=1,
-                )
+            candidate_ids = [self.settings.marathon_group_id]
+            abs_str = str(abs(self.settings.marathon_group_id))
+            if not abs_str.startswith("100"):
+                candidate_ids.append(int(f"-100{abs_str}"))
+            elif self.settings.marathon_group_id > 0:
+                candidate_ids.append(-self.settings.marathon_group_id)
+
+            last_exc: Optional[Exception] = None
+            created = None
+            used_chat_id = self.settings.marathon_group_id
+            for cid in candidate_ids:
+                try:
+                    created = self.bot.create_chat_invite_link(
+                        chat_id=cid,
+                        name=link_label,
+                        member_limit=1,
+                    )
+                    used_chat_id = cid
+                    break
+                except Exception as exc:
+                    last_exc = exc
+
+            if created is not None:
                 saved_link = self.db.save_invite_link_if_absent(user_id, created.invite_link)
                 if saved_link != created.invite_link:
                     # Another worker raced; revoke redundant link
                     try:
-                        self.bot.revoke_chat_invite_link(
-                            self.settings.marathon_group_id, created.invite_link
-                        )
+                        self.bot.revoke_chat_invite_link(used_chat_id, created.invite_link)
                     except Exception:
                         pass
-                logger.info("Issued 1-user invite link for user_id=%s", user_id)
+                logger.info("Issued 1-user invite link for user_id=%s in chat_id=%s", user_id, used_chat_id)
                 return True, saved_link, sub_res
-            except Exception as exc:
-                logger.error(
-                    "Failed to create invite link in group %s for user %s: %s",
-                    self.settings.marathon_group_id,
-                    user_id,
-                    exc,
-                )
-                self.notify_admins(
-                    f"🚨 <b>Group Invite Link Error!</b>\n"
-                    f"Could not create a 1-user invite link in group <code>{self.settings.marathon_group_id}</code> "
-                    f"for user <code>{user_id}</code>.\n"
-                    f"Ensure the bot is an <b>Administrator</b> in the marathon group with "
-                    f"<b>Invite Users via Link</b> enabled!\n"
-                    f"Error: <code>{html.escape(str(exc))}</code>"
-                )
-                return False, None, sub_res
+
+            logger.error(
+                "Failed to create invite link in group %s for user %s: %s",
+                self.settings.marathon_group_id,
+                user_id,
+                last_exc,
+            )
+            self.notify_admins(
+                f"🚨 <b>Group Invite Link Error!</b>\n"
+                f"Could not create a 1-user invite link in chat <code>{self.settings.marathon_group_id}</code> "
+                f"(also tried <code>{candidate_ids[-1]}</code>) for user <code>{user_id}</code>.\n"
+                f"Ensure the bot is an <b>Administrator</b> in the marathon group/channel with "
+                f"<b>Invite Users via Link</b> enabled!\n"
+                f"Error: <code>{html.escape(str(last_exc))}</code>"
+            )
+            return False, None, sub_res
 
     def send_invite_message(self, chat_id: int, lang: str, invite_link: str) -> None:
         markup = types.InlineKeyboardMarkup()
@@ -556,6 +571,84 @@ def register_handlers(bot: telebot.TeleBot, service: MarathonBotService) -> None
             return
 
         bot.answer_callback_query(call.id)
+
+    @bot.message_handler(commands=["chatid"])
+    def cmd_chatid(message: types.Message) -> None:
+        title = html.escape(message.chat.title or message.chat.type)
+        bot.reply_to(
+            message,
+            f"🆔 <b>Chat:</b> {title}\n"
+            f"<b>Chat ID:</b> <code>{message.chat.id}</code>\n"
+            f"<b>Your User ID:</b> <code>{message.from_user.id}</code>",
+            parse_mode="HTML",
+        )
+
+    @bot.channel_post_handler(commands=["chatid"])
+    def cmd_channel_chatid(message: types.Message) -> None:
+        title = html.escape(message.chat.title or "Channel")
+        info = (
+            f"🆔 <b>Channel:</b> {title}\n"
+            f"<b>MARATHON_GROUP_ID:</b> <code>{message.chat.id}</code>"
+        )
+        if settings.admin_ids:
+            service.notify_admins(info)
+            try:
+                bot.delete_message(message.chat.id, message.message_id)
+                return
+            except Exception:
+                pass
+        bot.reply_to(message, info, parse_mode="HTML")
+
+    @bot.my_chat_member_handler()
+    def handle_bot_added_or_promoted(update: types.ChatMemberUpdated) -> None:
+        chat = update.chat
+        new_member = update.new_chat_member
+        status = getattr(new_member, "status", "")
+        can_invite = getattr(new_member, "can_invite_users", None)
+        info = (
+            f"🤖 <b>Bot membership updated!</b>\n"
+            f"Chat: <b>{html.escape(chat.title or chat.type)}</b> ({html.escape(chat.type)})\n"
+            f"<b>MARATHON_GROUP_ID:</b> <code>{chat.id}</code>\n"
+            f"Bot role: <code>{html.escape(str(status))}</code>\n"
+            f"Can invite users via link: <code>{can_invite}</code>"
+        )
+        logger.info("Bot chat_member update: chat_id=%s title=%r status=%s can_invite=%s", chat.id, chat.title, status, can_invite)
+        service.notify_admins(info)
+
+    @bot.message_handler(
+        func=lambda m: getattr(m, "forward_from_chat", None) is not None
+        or getattr(m, "forward_origin", None) is not None,
+        chat_types=["private"],
+        content_types=["text", "photo", "video", "document", "animation"],
+    )
+    def handle_forwarded_from_channel(message: types.Message) -> None:
+        # Only inspect forwarded chat IDs for admins (or if ADMIN_IDS is not configured yet)
+        if settings.admin_ids and message.from_user.id not in settings.admin_ids:
+            if message.content_type in ("photo", "document"):
+                handle_screenshot(message)
+            else:
+                handle_text_fallback(message)
+            return
+
+        fwd_chat = getattr(message, "forward_from_chat", None)
+        if fwd_chat is None:
+            origin = getattr(message, "forward_origin", None)
+            fwd_chat = getattr(origin, "chat", None) or getattr(origin, "sender_chat", None)
+
+        if fwd_chat is not None:
+            title = html.escape(getattr(fwd_chat, "title", None) or "Chat")
+            bot.reply_to(
+                message,
+                f"🆔 <b>Forwarded from:</b> {title}\n"
+                f"<b>Numeric ID (MARATHON_GROUP_ID):</b> <code>{fwd_chat.id}</code>",
+                parse_mode="HTML",
+            )
+            return
+
+        if message.content_type in ("photo", "document"):
+            handle_screenshot(message)
+        else:
+            handle_text_fallback(message)
 
     @bot.message_handler(content_types=["photo", "document"], chat_types=["private"])
     def handle_screenshot(message: types.Message) -> None:
