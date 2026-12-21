@@ -111,12 +111,18 @@ MESSAGES: Dict[str, Dict[str, str]] = {
         "en": "✅ <b>Subscriptions verified!</b>\nNow repost our post and send the screenshot here.",
     },
     "screenshot_queued": {
-        "ru": "⏳ Скриншот получен! ИИ проверяет его — скоро пришлю ответ.",
-        "en": "⏳ Screenshot received! AI is checking it — I'll reply shortly.",
+        "ru": (
+            "⏳ <b>Скриншот принят!</b>\n"
+            "Из-за большого количества заявок проверка может занять <b>от 1 до 20 минут</b> — как только всё проверим, я пришлю ответ сюда."
+        ),
+        "en": (
+            "⏳ <b>Screenshot received!</b>\n"
+            "Due to a high volume of requests, verification may take <b>1 to 20 minutes</b> — I'll message you right here once it's checked."
+        ),
     },
     "screenshot_already_pending": {
-        "ru": "⏳ ИИ уже проверяет твой скриншот, подожди немного.",
-        "en": "⏳ AI is already checking your screenshot, please wait a moment.",
+        "ru": "⏳ Твой скриншот уже на проверке (из-за большого потока заявок это может занять от 1 до 20 минут).",
+        "en": "⏳ Your screenshot is already being checked (due to high request volume, this may take 1 to 20 minutes).",
     },
     "screenshot_already_verified": {
         "ru": "✅ Репост уже подтверждён! Нажми «🔄 Проверить подписки», чтобы получить ссылку.",
@@ -148,13 +154,13 @@ MESSAGES: Dict[str, Dict[str, str]] = {
     },
     "repost_rejected_sent_to_admin": {
         "ru": (
-            "⚠️ ИИ не смог автоматически подтвердить репост (<i>{reason}</i>), "
-            "поэтому я сразу отправил твой скриншот организатору на проверку.\n\n"
+            "⚠️ Автоматически подтвердить репост не удалось (<i>{reason}</i>), "
+            "поэтому скриншот передан организатору на проверку (это может занять <b>от 1 до 20 минут</b> из-за большого количества заявок).\n\n"
             "Можешь дождаться ответа или сразу отправить другой скриншот сюда."
         ),
         "en": (
-            "⚠️ AI couldn't confirm the repost automatically (<i>{reason}</i>), "
-            "so I've forwarded your screenshot directly to an organizer for review.\n\n"
+            "⚠️ Couldn't confirm the repost automatically (<i>{reason}</i>), "
+            "so your screenshot was sent to an organizer for review (may take <b>1 to 20 minutes</b> due to high request volume).\n\n"
             "You can wait for approval or send another screenshot right away."
         ),
     },

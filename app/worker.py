@@ -126,15 +126,15 @@ class ScreenshotVerificationWorker:
                 telegram_file_id=telegram_file_id,
                 note=err_note,
             )
-            try:
-                msg_key = "auto_sent_to_admin_on_error" if sent_to_admins else "repost_check_error"
-                self.service.bot.send_message(
-                    user_id,
-                    t(msg_key, lang),
-                    parse_mode="HTML",
-                )
-            except Exception:
-                pass
+            if not sent_to_admins:
+                try:
+                    self.service.bot.send_message(
+                        user_id,
+                        t("repost_check_error", lang),
+                        parse_mode="HTML",
+                    )
+                except Exception:
+                    pass
             return
 
         verdict_json = verdict.model_dump_json()
