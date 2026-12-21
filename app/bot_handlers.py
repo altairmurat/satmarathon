@@ -508,6 +508,7 @@ def register_handlers(bot: telebot.TeleBot, service: MarathonBotService) -> None
             return
 
         db.set_repost_verified(target_id, True)
+        db.set_latest_screenshot_admin_decision(target_id, approved=True)
         db.set_manual_review_requested(target_id, False)
         lang = target_user["lang"]
 
@@ -733,6 +734,7 @@ def register_handlers(bot: telebot.TeleBot, service: MarathonBotService) -> None
 
             if action == "adm_app":
                 db.set_repost_verified(target_id, True)
+                db.set_latest_screenshot_admin_decision(target_id, approved=True)
                 issued, link, sub_res = service.try_issue_invite_link(target_id)
                 if issued and link:
                     service.send_invite_message(target_id, target_lang, link)
@@ -759,6 +761,7 @@ def register_handlers(bot: telebot.TeleBot, service: MarathonBotService) -> None
                     )
                     status_note = "⚠️ Approved, but group link creation failed (check bot permissions)."
             else:
+                db.set_latest_screenshot_admin_decision(target_id, approved=False)
                 bot.send_message(
                     target_id, t("manual_rejected_by_admin", target_lang), parse_mode="HTML"
                 )

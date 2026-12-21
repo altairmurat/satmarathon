@@ -146,13 +146,14 @@ class ScreenshotVerificationWorker:
                 image_b64=image_b64, mime_type=mime_type
             )
         except Exception as exc:
+            err_detail = str(exc).strip() or type(exc).__name__
             logger.error(
                 "Gemini verification error for screenshot_id=%s user_id=%s: %s",
                 screenshot_id,
                 user_id,
-                exc,
+                err_detail,
             )
-            err_note = f"AI technical error: {exc}"
+            err_note = f"AI technical error: {err_detail}"
             self.db.complete_screenshot_check(
                 screenshot_id=screenshot_id,
                 approved=False,

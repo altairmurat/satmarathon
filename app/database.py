@@ -445,7 +445,7 @@ class Database:
         pending screenshots (1 at a time by default so rows move in real time).
         """
         now = utc_now_iso()
-        stale_cutoff = (datetime.now(timezone.utc) - timedelta(seconds=45)).isoformat()
+        stale_cutoff = (datetime.now(timezone.utc) - timedelta(seconds=90)).isoformat()
         with self.connection() as conn:
             cur = conn.cursor()
             cur.execute(
@@ -527,6 +527,32 @@ class Database:
                         """
                     ),
                     (new_status, ai_verdict_json, rejection_reason, now, screenshot_id),
+                )
+
+    def set_latest_screenshot_admin_decision(self, user_id: int, approved: bool) -> None:
+        """Updates the user's latest screenshot row in `screenshots` when an admin clicks Approve/Reject."""
+        now = utc_now_iso()
+        new_status = "approved" if approved else "rejected"
+        note = "Approved by admin" if approved else "Rejected by admin"
+        with self.connection() as conn:
+            cur = conn.cursor()
+            cur.execute(
+                self._sql(
+                    "SELECT id FROM screenshots WHERE user_id = ? ORDER BY id DESC LIMIT 1"
+                ),
+                (user_id,),
+            )
+            latest = self._fetchone(cur)
+            if latest:
+                cur.execute(
+                    self._sql(
+                        """
+                        UPDATE screenshots
+                        SET status = ?, rejection_reason = ?, image_b64 = NULL, checked_at = ?
+                        WHERE id = ?
+                        """
+                    ),
+                    (new_status, note, now, int(latest["id"])),
                 )
 
     def requeue_or_fail_screenshot(

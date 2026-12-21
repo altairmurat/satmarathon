@@ -8,8 +8,8 @@ from pydantic import BaseModel, Field
 
 logger = logging.getLogger(__name__)
 
-PER_MODEL_HARD_TIMEOUT_SEC = 18.0
-MODEL_COOLDOWN_SEC = 600.0
+PER_MODEL_HARD_TIMEOUT_SEC = 40.0
+MODEL_COOLDOWN_SEC = 300.0
 
 TRANSIENT_ERROR_MARKERS = (
     "503",
@@ -127,9 +127,10 @@ class GeminiRepostVerifier:
             f"({channels_str}) and send a screenshot as proof.\n\n"
             "APPROVE (is_valid_repost = true) when ANY of the following is shown:\n"
             "1. A Telegram Story or Instagram Story (or TikTok/WhatsApp story) displaying our SAT Marathon "
-            "post, flyer, link, or mention of the SAT marathon / @upswithaltair / @yourSATbuddy / Altair / Aisana.\n"
-            "2. A forwarded message ('Forwarded from ...' / 'Переслано от ...') of our post inside a chat with "
-            "friends, a study group, or the user's own channel.\n"
+            "post, flyer ('FREE SAT MARATHON'), link (@satf4bot), or mention of @upswithaltair / @yourSATbuddy / Altair / Aisana.\n"
+            "2. Our SAT Marathon post/flyer sent or forwarded inside a private chat with a friend, a study group, "
+            "or the user's own channel (even if 'Forwarded from' header is hidden or cropped, as long as the chat "
+            "clearly belongs to a DM with another person or another group/channel rather than viewing @upswithaltair or @yourSATbuddy itself).\n"
             "3. A repost/share interface confirming the post was published to their story or chat.\n\n"
             "REJECT (is_valid_repost = false) when:\n"
             "1. The user simply opened @upswithaltair or @yourSATbuddy and took a screenshot of the channel "
@@ -166,7 +167,7 @@ class GeminiRepostVerifier:
                         "schema": RepostVerificationResult.model_json_schema(),
                     },
                     store=False,
-                    timeout=15.0,
+                    timeout=35.0,
                 )
 
             try:
