@@ -70,6 +70,25 @@ def create_app(settings: Optional[Settings] = None) -> FastAPI:
         db.init_db()
         worker.start()
 
+        try:
+            bot.set_my_commands(
+                [telebot.types.BotCommand("start", "Регистрация на SAT Марафон")]
+            )
+            for adm_id in cfg.admin_ids:
+                try:
+                    bot.set_my_commands(
+                        [
+                            telebot.types.BotCommand("sendmessage", "Написать своё сообщение всем"),
+                            telebot.types.BotCommand("admin", "Админ-панель и рассылки"),
+                            telebot.types.BotCommand("start", "Стартовое меню"),
+                        ],
+                        scope=telebot.types.BotCommandScopeChat(adm_id),
+                    )
+                except Exception:
+                    pass
+        except Exception as exc:
+            logger.warning("Could not register bot menu commands: %s", exc)
+
         if cfg.use_webhook:
             webhook_target = f"{cfg.webhook_url}/webhook"
             bot.remove_webhook()

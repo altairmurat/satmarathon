@@ -35,6 +35,9 @@ class MarathonBotService:
         self.settings = settings
         self._invite_locks: Dict[int, threading.Lock] = {}
         self._locks_guard = threading.Lock()
+        self.pending_admin_compose: set[int] = set()
+        # Maps admin_id -> {"mode": "copy", "chat_id": int, "message_id": int} or {"mode": "text", "text": str}
+        self.staged_admin_broadcast: Dict[int, dict] = {}
 
     def _get_user_lock(self, user_id: int) -> threading.Lock:
         with self._locks_guard:
@@ -300,6 +303,99 @@ def register_handlers(bot: telebot.TeleBot, service: MarathonBotService) -> None
             default_lang=default_lang,
         )
 
+    def _start_admin_compose(chat_id: int, admin_id: int) -> None:
+        service.pending_admin_compose.add(admin_id)
+        kb = types.InlineKeyboardMarkup()
+        kb.row(types.InlineKeyboardButton("✖️ Отмена", callback_data="adm_custom_cancel"))
+        bot.send_message(
+            chat_id,
+            "✍️ <b>Режим рассылки (/sendMessage)</b>\n\n"
+            "Отправь сюда своё сообщение — можно обычный текст, фото с подписью, видео, голосовое или кружочек.\n"
+            "Перед отправкой я спрошу подтверждение.",
+            parse_mode="HTML",
+            reply_markup=kb,
+        )
+
+    def _prompt_custom_broadcast_confirm(chat_id: int, admin_id: int) -> None:
+        total_all = len(db.get_all_user_ids())
+        since_unlinked = len(db.get_users_since("2026-12-20", only_without_link=True))
+        kb = types.InlineKeyboardMarkup()
+        if total_all > 0:
+            kb.row(
+                types.InlineKeyboardButton(
+                    f"✅ Отправить ВСЕМ ({total_all} чел.)",
+                    callback_data="adm_custom_send:all",
+                )
+            )
+        if since_unlinked > 0:
+            kb.row(
+                types.InlineKeyboardButton(
+                    f"🎯 Только с 20 дек без ссылки ({since_unlinked} чел.)",
+                    callback_data="adm_custom_send:unlinked",
+                )
+            )
+        kb.row(types.InlineKeyboardButton("✖️ Отмена", callback_data="adm_custom_cancel"))
+        bot.send_message(
+            chat_id,
+            f"📨 <b>Сообщение готово к рассылке!</b>\n"
+            f"Выбери, кому отправить (или нажми Отмена):",
+            parse_mode="HTML",
+            reply_markup=kb,
+        )
+
+    @bot.message_handler(commands=["cancel"], chat_types=["private"])
+    def cmd_cancel(message: types.Message) -> None:
+        uid = message.from_user.id
+        if uid in service.pending_admin_compose or uid in service.staged_admin_broadcast:
+            service.pending_admin_compose.discard(uid)
+            service.staged_admin_broadcast.pop(uid, None)
+            bot.reply_to(message, "✖️ Рассылка отменена.")
+
+    @bot.message_handler(
+        commands=["sendMessage", "sendmessage"], chat_types=["private"]
+    )
+    def cmd_send_message(message: types.Message) -> None:
+        admin_id = message.from_user.id
+        if admin_id not in settings.admin_ids:
+            return
+        inline_text = (message.text or "").partition(" ")[2].strip()
+        if inline_text:
+            service.pending_admin_compose.discard(admin_id)
+            service.staged_admin_broadcast[admin_id] = {
+                "mode": "text",
+                "text": inline_text,
+            }
+            _prompt_custom_broadcast_confirm(message.chat.id, admin_id)
+        else:
+            _start_admin_compose(message.chat.id, admin_id)
+
+    @bot.message_handler(
+        func=lambda m: m.from_user is not None
+        and m.from_user.id in service.pending_admin_compose
+        and not ((m.text or "").startswith("/")),
+        chat_types=["private"],
+        content_types=[
+            "text",
+            "photo",
+            "video",
+            "audio",
+            "voice",
+            "video_note",
+            "document",
+            "animation",
+            "sticker",
+        ],
+    )
+    def handle_admin_composed_message(message: types.Message) -> None:
+        admin_id = message.from_user.id
+        service.pending_admin_compose.discard(admin_id)
+        service.staged_admin_broadcast[admin_id] = {
+            "mode": "copy",
+            "chat_id": message.chat.id,
+            "message_id": message.message_id,
+        }
+        _prompt_custom_broadcast_confirm(message.chat.id, admin_id)
+
     @bot.message_handler(commands=["start", "status", "help"], chat_types=["private"])
     def cmd_start(message: types.Message) -> None:
         user = _ensure_user(message.from_user)
@@ -342,10 +438,16 @@ def register_handlers(bot: telebot.TeleBot, service: MarathonBotService) -> None
             f"✅ Joined marathon group: <b>{stats['joined_group']}</b>\n\n"
             f"📅 <b>С 20 декабря:</b> всего <b>{since_all}</b> (без ссылки: <b>{since_unlinked}</b>)\n\n"
             "<b>Admin commands:</b>\n"
-            "• <code>/approve &lt;user_id&gt;</code> — manually approve user's repost\n"
-            "• <code>/broadcast &lt;text&gt;</code> — send custom text to all users"
+            "• <code>/sendMessage</code> — написать своё сообщение всем\n"
+            "• <code>/approve &lt;user_id&gt;</code> — вручную одобрить репост"
         )
         adm_kb = types.InlineKeyboardMarkup()
+        adm_kb.row(
+            types.InlineKeyboardButton(
+                "✍️ Написать своё сообщение всем (/sendMessage)",
+                callback_data="adm_compose_start",
+            )
+        )
         adm_kb.row(
             types.InlineKeyboardButton(
                 f"🔄 «Попробуйте ещё раз» без ссылки ({since_unlinked})",
@@ -755,6 +857,96 @@ def register_handlers(bot: telebot.TeleBot, service: MarathonBotService) -> None
 
             threading.Thread(
                 target=_run_retry_broadcast, name="retry-broadcast", daemon=True
+            ).start()
+            return
+
+        if data == "adm_compose_start":
+            if call.from_user.id not in settings.admin_ids:
+                bot.answer_callback_query(call.id, "Unauthorized", show_alert=True)
+                return
+            bot.answer_callback_query(call.id)
+            _start_admin_compose(call.message.chat.id, call.from_user.id)
+            return
+
+        if data == "adm_custom_cancel":
+            if call.from_user.id not in settings.admin_ids:
+                bot.answer_callback_query(call.id, "Unauthorized", show_alert=True)
+                return
+            service.pending_admin_compose.discard(call.from_user.id)
+            service.staged_admin_broadcast.pop(call.from_user.id, None)
+            bot.answer_callback_query(call.id, "Отменено")
+            try:
+                bot.edit_message_text(
+                    "✖️ Рассылка отменена.",
+                    chat_id=call.message.chat.id,
+                    message_id=call.message.message_id,
+                )
+            except Exception:
+                pass
+            return
+
+        if data.startswith("adm_custom_send:"):
+            admin_id = call.from_user.id
+            if admin_id not in settings.admin_ids:
+                bot.answer_callback_query(call.id, "Unauthorized", show_alert=True)
+                return
+            staged = service.staged_admin_broadcast.pop(admin_id, None)
+            if not staged:
+                bot.answer_callback_query(call.id, "Сообщение не найдено, нажми /sendMessage заново", show_alert=True)
+                return
+
+            scope = data.partition(":")[2]
+            if scope == "unlinked":
+                recipient_ids = [
+                    int(u["user_id"])
+                    for u in db.get_users_since("2026-12-20", only_without_link=True)
+                ]
+            else:
+                recipient_ids = db.get_all_user_ids()
+
+            bot.answer_callback_query(call.id, f"Отправляю ({len(recipient_ids)} чел.)...")
+            try:
+                bot.edit_message_text(
+                    f"⏳ Отправляю твоё сообщение <b>{len(recipient_ids)}</b> пользователям...",
+                    chat_id=call.message.chat.id,
+                    message_id=call.message.message_id,
+                    parse_mode="HTML",
+                )
+            except Exception:
+                pass
+
+            admin_chat_id = call.message.chat.id
+
+            def _run_custom_broadcast() -> None:
+                sent = 0
+                failed = 0
+                for uid in recipient_ids:
+                    try:
+                        if staged["mode"] == "copy":
+                            bot.copy_message(
+                                chat_id=uid,
+                                from_chat_id=staged["chat_id"],
+                                message_id=staged["message_id"],
+                            )
+                        else:
+                            bot.send_message(uid, staged["text"], parse_mode="HTML")
+                        sent += 1
+                    except Exception:
+                        failed += 1
+                    time.sleep(0.05)
+                try:
+                    bot.send_message(
+                        admin_chat_id,
+                        f"✅ <b>Твоё сообщение разослано!</b>\n"
+                        f"Доставлено: <b>{sent}</b>\n"
+                        f"Не доставлено (заблокировали бота): <b>{failed}</b>",
+                        parse_mode="HTML",
+                    )
+                except Exception:
+                    pass
+
+            threading.Thread(
+                target=_run_custom_broadcast, name="custom-broadcast", daemon=True
             ).start()
             return
 
