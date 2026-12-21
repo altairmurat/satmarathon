@@ -424,37 +424,50 @@ def register_handlers(bot: telebot.TeleBot, service: MarathonBotService) -> None
     @bot.message_handler(commands=["stats", "admin"], chat_types=["private"])
     def cmd_stats(message: types.Message) -> None:
         if message.from_user.id not in settings.admin_ids:
+            bot.reply_to(
+                message,
+                f"⛔ Нет доступа к админ-панели.\nВаш Telegram ID: <code>{message.from_user.id}</code> (должен быть в <code>ADMIN_IDS</code>).",
+                parse_mode="HTML",
+            )
             return
-        stats = db.get_stats()
-        errored_users = db.get_users_with_screenshot_error("2026-12-20")
-        errored_count = len(errored_users)
-        text = (
-            "📊 <b>SAT Marathon Bot — Admin Panel</b>\n\n"
-            f"👥 Total users started: <b>{stats['total_users']}</b>\n"
-            f"📢 Subscriptions verified: <b>{stats['subscribed_verified']}</b>\n"
-            f"📸 Reposts verified: <b>{stats['repost_verified']}</b>\n"
-            f"⏳ Pending Gemini queue: <b>{stats['pending_queue']}</b>\n"
-            f"🔗 1-user invite links issued: <b>{stats['links_issued']}</b>\n"
-            f"✅ Joined marathon group: <b>{stats['joined_group']}</b>\n\n"
-            f"⚠️ <b>Получили Error при отправке фото (с 20 дек):</b> <b>{errored_count}</b>\n\n"
-            "<b>Admin commands:</b>\n"
-            "• <code>/sendMessage</code> — написать своё сообщение всем\n"
-            "• <code>/approve &lt;user_id&gt;</code> — вручную одобрить репост"
-        )
-        adm_kb = types.InlineKeyboardMarkup()
-        adm_kb.row(
-            types.InlineKeyboardButton(
-                f"🔄 «Попробуйте ещё раз» получившим Error ({errored_count})",
-                callback_data="adm_retry_ask:errored",
+        try:
+            stats = db.get_stats()
+            errored_users = db.get_users_with_screenshot_error("2026-12-20")
+            errored_count = len(errored_users)
+            text = (
+                "📊 <b>SAT Marathon Bot — Admin Panel</b>\n\n"
+                f"👥 Total users started: <b>{stats['total_users']}</b>\n"
+                f"📢 Subscriptions verified: <b>{stats['subscribed_verified']}</b>\n"
+                f"📸 Reposts verified: <b>{stats['repost_verified']}</b>\n"
+                f"⏳ Pending Gemini queue: <b>{stats['pending_queue']}</b>\n"
+                f"🔗 1-user invite links issued: <b>{stats['links_issued']}</b>\n"
+                f"✅ Joined marathon group: <b>{stats['joined_group']}</b>\n\n"
+                f"⚠️ <b>Получили Error при отправке фото (с 20 дек):</b> <b>{errored_count}</b>\n\n"
+                "<b>Admin commands:</b>\n"
+                "• <code>/sendMessage</code> — написать своё сообщение всем\n"
+                "• <code>/approve &lt;user_id&gt;</code> — вручную одобрить репост"
             )
-        )
-        adm_kb.row(
-            types.InlineKeyboardButton(
-                "✍️ Написать своё сообщение всем (/sendMessage)",
-                callback_data="adm_compose_start",
+            adm_kb = types.InlineKeyboardMarkup()
+            adm_kb.row(
+                types.InlineKeyboardButton(
+                    f"🔄 «Попробуйте ещё раз» получившим Error ({errored_count})",
+                    callback_data="adm_retry_ask:errored",
+                )
             )
-        )
-        bot.send_message(message.chat.id, text, parse_mode="HTML", reply_markup=adm_kb)
+            adm_kb.row(
+                types.InlineKeyboardButton(
+                    "✍️ Написать своё сообщение всем (/sendMessage)",
+                    callback_data="adm_compose_start",
+                )
+            )
+            bot.send_message(message.chat.id, text, parse_mode="HTML", reply_markup=adm_kb)
+        except Exception as exc:
+            logger.exception("Error in /stats command: %s", exc)
+            bot.reply_to(
+                message,
+                f"⚠️ Ошибка при загрузке статистики: <code>{html.escape(str(exc))}</code>",
+                parse_mode="HTML",
+            )
 
     @bot.message_handler(commands=["approve"], chat_types=["private"])
     def cmd_approve(message: types.Message) -> None:

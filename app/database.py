@@ -613,16 +613,22 @@ class Database:
                             AND s.created_at >= ?
                             AND (
                                 s.status = 'error'
-                                OR s.ai_verdict_json = '{"error": true}'
+                                OR s.ai_verdict_json = ?
                                 OR s.retry_count > 0
-                                OR s.rejection_reason LIKE '%Error code:%'
-                                OR s.rejection_reason LIKE '%AI technical error:%'
-                                OR s.rejection_reason LIKE '%service_unavailable%'
+                                OR s.rejection_reason LIKE ?
+                                OR s.rejection_reason LIKE ?
+                                OR s.rejection_reason LIKE ?
                             )
                       )
                     ORDER BY updated_at DESC
                     """
                 ),
-                (since_iso,),
+                (
+                    since_iso,
+                    '{"error": true}',
+                    "%Error code:%",
+                    "%AI technical error:%",
+                    "%service_unavailable%",
+                ),
             )
             return self._fetchall(cur)
