@@ -138,7 +138,12 @@ class ScreenshotVerificationWorker:
             return
 
         verdict_json = verdict.model_dump_json()
-        reason = verdict.reason_en if lang == "en" else verdict.reason_ru
+        if lang == "en":
+            reason = verdict.reason_en
+        elif lang == "kk":
+            reason = verdict.reason_kk or verdict.reason_ru
+        else:
+            reason = verdict.reason_ru
 
         if verdict.is_valid_repost:
             self.db.complete_screenshot_check(

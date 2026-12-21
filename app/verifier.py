@@ -53,6 +53,13 @@ class RepostVerificationResult(BaseModel):
             "If rejected, clearly explain what is missing so they can send a valid screenshot."
         )
     )
+    reason_kk: str = Field(
+        default="",
+        description=(
+            "Short, polite 1-2 sentence explanation in Kazakh for the student. "
+            "If rejected, clearly explain what is missing so they can send a valid screenshot."
+        ),
+    )
     reason_en: str = Field(
         description=(
             "Short, polite 1-2 sentence explanation in English for the student. "

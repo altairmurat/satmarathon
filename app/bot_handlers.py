@@ -119,14 +119,22 @@ class MarathonBotService:
         self, lang: str, missing_channels: Optional[List[str]] = None, invite_link: Optional[str] = None
     ) -> types.InlineKeyboardMarkup:
         markup = types.InlineKeyboardMarkup()
+        lang_options = [
+            ("kk", "🇰🇿 Қазақша"),
+            ("ru", "🇷🇺 Русский"),
+            ("en", "🇬🇧 English"),
+        ]
+        lang_buttons = [
+            types.InlineKeyboardButton(label, callback_data=f"set_lang:{code}")
+            for code, label in lang_options
+            if code != lang
+        ]
 
         if invite_link:
             markup.row(
                 types.InlineKeyboardButton(t("btn_join_group", lang), url=invite_link)
             )
-            markup.row(
-                types.InlineKeyboardButton(t("btn_switch_lang", lang), callback_data="toggle_lang")
-            )
+            markup.row(*lang_buttons)
             return markup
 
         channels_to_show = missing_channels if missing_channels is not None else self.settings.required_channels
@@ -145,9 +153,9 @@ class MarathonBotService:
             types.InlineKeyboardButton(t("btn_check_subs", lang), callback_data="check_subs")
         )
         markup.row(
-            types.InlineKeyboardButton(t("btn_how_repost", lang), callback_data="how_repost"),
-            types.InlineKeyboardButton(t("btn_switch_lang", lang), callback_data="toggle_lang"),
+            types.InlineKeyboardButton(t("btn_how_repost", lang), callback_data="how_repost")
         )
+        markup.row(*lang_buttons)
         return markup
 
     def check_subscriptions(self, user_id: int) -> SubscriptionCheckResult:
@@ -405,8 +413,13 @@ def register_handlers(bot: telebot.TeleBot, service: MarathonBotService) -> None
         user = _ensure_user(call.from_user)
         lang = user["lang"]
 
-        if data == "toggle_lang":
-            new_lang = "en" if lang == "ru" else "ru"
+        if data == "toggle_lang" or data.startswith("set_lang:"):
+            if data.startswith("set_lang:"):
+                requested = data.partition(":")[2]
+                new_lang = requested if requested in ("ru", "kk", "en") else "ru"
+            else:
+                cycle = {"ru": "kk", "kk": "en", "en": "ru"}
+                new_lang = cycle.get(lang, "ru")
             db.set_user_lang(user["user_id"], new_lang)
             invite_link = user.get("invite_link")
             welcome_html = render_welcome(

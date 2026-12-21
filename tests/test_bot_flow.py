@@ -9,7 +9,7 @@ from fastapi.testclient import TestClient
 from app.bot_handlers import MarathonBotService
 from app.config import Settings
 from app.database import Database
-from app.i18n import render_welcome
+from app.i18n import MESSAGES, detect_initial_lang, render_welcome, t
 from app.server import create_app
 from app.verifier import GeminiRepostVerifier, RepostVerificationResult
 from app.worker import ScreenshotVerificationWorker
@@ -225,9 +225,17 @@ class TestMarathonBotFlow(unittest.TestCase):
 
     def test_welcome_contains_support_contact(self):
         ru_msg = render_welcome("ru", "Altair", ["@yourSATbuddy", "@upswithaltair"], False, False, False)
+        kk_msg = render_welcome("kk", "Altair", ["@yourSATbuddy", "@upswithaltair"], False, False, False)
         en_msg = render_welcome("en", "Altair", ["@yourSATbuddy", "@upswithaltair"], False, False, False)
         self.assertIn("@taltrm", ru_msg)
+        self.assertIn("@taltrm", kk_msg)
         self.assertIn("@taltrm", en_msg)
+        self.assertIn("ТЕГІН SAT Марафонына", kk_msg)
+        self.assertEqual(detect_initial_lang("kk"), "kk")
+        for key, variants in MESSAGES.items():
+            self.assertIn("ru", variants, f"Missing 'ru' in {key}")
+            self.assertIn("kk", variants, f"Missing 'kk' in {key}")
+            self.assertIn("en", variants, f"Missing 'en' in {key}")
 
     @patch("app.server.telebot.TeleBot")
     def test_fastapi_health_and_webhook_secret_auth(self, mock_telebot_cls):
