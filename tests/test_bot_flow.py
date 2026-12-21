@@ -237,6 +237,22 @@ class TestMarathonBotFlow(unittest.TestCase):
             self.assertIn("kk", variants, f"Missing 'kk' in {key}")
             self.assertIn("en", variants, f"Missing 'en' in {key}")
 
+    def test_get_users_since_filters_by_date_and_link_status(self):
+        self.db.upsert_user(5001, "recent_no_link", "Alikhan", None, default_lang="kk")
+        self.db.upsert_user(5002, "recent_with_link", "Madina", None, default_lang="ru")
+        self.db.save_invite_link_if_absent(5002, "https://t.me/+alreadyJoined")
+        self.db.upsert_user(5003, "old_user", "Old", None, default_lang="ru")
+        with self.db.connection() as conn:
+            conn.cursor().execute(
+                "UPDATE users SET created_at = '2026-12-15T00:00:00+00:00', updated_at = '2026-12-15T00:00:00+00:00' WHERE user_id = 5003"
+            )
+
+        all_since_dec20 = self.db.get_users_since("2026-12-20", only_without_link=False)
+        unlinked_since_dec20 = self.db.get_users_since("2026-12-20", only_without_link=True)
+
+        self.assertEqual({u["user_id"] for u in all_since_dec20}, {5001, 5002})
+        self.assertEqual({u["user_id"] for u in unlinked_since_dec20}, {5001})
+
     @patch("app.server.telebot.TeleBot")
     def test_fastapi_health_and_webhook_secret_auth(self, mock_telebot_cls):
         mock_bot_instance = MagicMock()

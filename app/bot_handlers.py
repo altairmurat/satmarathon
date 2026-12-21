@@ -3,6 +3,7 @@ import hashlib
 import html
 import logging
 import threading
+import time
 from dataclasses import dataclass
 from typing import Dict, List, Optional, Tuple
 
@@ -329,19 +330,35 @@ def register_handlers(bot: telebot.TeleBot, service: MarathonBotService) -> None
         if message.from_user.id not in settings.admin_ids:
             return
         stats = db.get_stats()
+        since_unlinked = len(db.get_users_since("2026-12-20", only_without_link=True))
+        since_all = len(db.get_users_since("2026-12-20", only_without_link=False))
         text = (
-            "📊 <b>SAT Marathon Bot — Live Stats</b>\n\n"
+            "📊 <b>SAT Marathon Bot — Admin Panel</b>\n\n"
             f"👥 Total users started: <b>{stats['total_users']}</b>\n"
             f"📢 Subscriptions verified: <b>{stats['subscribed_verified']}</b>\n"
             f"📸 Reposts verified: <b>{stats['repost_verified']}</b>\n"
             f"⏳ Pending Gemini queue: <b>{stats['pending_queue']}</b>\n"
             f"🔗 1-user invite links issued: <b>{stats['links_issued']}</b>\n"
             f"✅ Joined marathon group: <b>{stats['joined_group']}</b>\n\n"
+            f"📅 <b>С 20 декабря:</b> всего <b>{since_all}</b> (без ссылки: <b>{since_unlinked}</b>)\n\n"
             "<b>Admin commands:</b>\n"
             "• <code>/approve &lt;user_id&gt;</code> — manually approve user's repost\n"
-            "• <code>/broadcast &lt;text&gt;</code> — send announcement to all users"
+            "• <code>/broadcast &lt;text&gt;</code> — send custom text to all users"
         )
-        bot.send_message(message.chat.id, text, parse_mode="HTML")
+        adm_kb = types.InlineKeyboardMarkup()
+        adm_kb.row(
+            types.InlineKeyboardButton(
+                f"🔄 «Попробуйте ещё раз» без ссылки ({since_unlinked})",
+                callback_data="adm_retry_ask:unlinked",
+            )
+        )
+        adm_kb.row(
+            types.InlineKeyboardButton(
+                f"📣 «Попробуйте ещё раз» ВСЕМ с 20 дек ({since_all})",
+                callback_data="adm_retry_ask:all",
+            )
+        )
+        bot.send_message(message.chat.id, text, parse_mode="HTML", reply_markup=adm_kb)
 
     @bot.message_handler(commands=["approve"], chat_types=["private"])
     def cmd_approve(message: types.Message) -> None:
@@ -624,6 +641,121 @@ def register_handlers(bot: telebot.TeleBot, service: MarathonBotService) -> None
             except Exception:
                 pass
             bot.send_message(call.message.chat.id, f"User <code>{target_id}</code>: {status_note}", parse_mode="HTML")
+            return
+
+        if data.startswith("adm_retry_ask:"):
+            if call.from_user.id not in settings.admin_ids:
+                bot.answer_callback_query(call.id, "Unauthorized", show_alert=True)
+                return
+            scope = data.partition(":")[2]
+            only_unlinked = scope == "unlinked"
+            targets = db.get_users_since("2026-12-20", only_without_link=only_unlinked)
+            count = len(targets)
+            scope_desc = (
+                "активным с 20 декабря, кто <b>ещё НЕ получил ссылку</b>"
+                if only_unlinked
+                else "<b>ВСЕМ</b> пользователям с 20 декабря"
+            )
+            confirm_kb = types.InlineKeyboardMarkup()
+            if count > 0:
+                confirm_kb.row(
+                    types.InlineKeyboardButton(
+                        f"✅ Отправить ({count} чел.)",
+                        callback_data=f"adm_retry_send:{scope}",
+                    ),
+                    types.InlineKeyboardButton("✖️ Отмена", callback_data="adm_retry_cancel"),
+                )
+            else:
+                confirm_kb.row(
+                    types.InlineKeyboardButton("✖️ Закрыть", callback_data="adm_retry_cancel")
+                )
+
+            preview_text = (
+                f"📨 <b>Подтверждение рассылки</b>\n\n"
+                f"Кому: {scope_desc}\n"
+                f"Количество получателей: <b>{count}</b>\n"
+                f"Язык: автоматически подстроится под язык каждого ученика (RU / KK / EN) + кнопки меню.\n\n"
+                f"<b>Пример текста (RU):</b>\n{t('retry_broadcast', 'ru')}"
+            )
+            bot.answer_callback_query(call.id)
+            bot.send_message(
+                call.message.chat.id,
+                preview_text,
+                parse_mode="HTML",
+                reply_markup=confirm_kb,
+            )
+            return
+
+        if data == "adm_retry_cancel":
+            if call.from_user.id not in settings.admin_ids:
+                bot.answer_callback_query(call.id, "Unauthorized", show_alert=True)
+                return
+            bot.answer_callback_query(call.id, "Отменено")
+            try:
+                bot.edit_message_text(
+                    "✖️ Рассылка отменена.",
+                    chat_id=call.message.chat.id,
+                    message_id=call.message.message_id,
+                )
+            except Exception:
+                pass
+            return
+
+        if data.startswith("adm_retry_send:"):
+            if call.from_user.id not in settings.admin_ids:
+                bot.answer_callback_query(call.id, "Unauthorized", show_alert=True)
+                return
+            scope = data.partition(":")[2]
+            only_unlinked = scope == "unlinked"
+            targets = db.get_users_since("2026-12-20", only_without_link=only_unlinked)
+            bot.answer_callback_query(call.id, f"Запущена рассылка ({len(targets)} чел.)...")
+            try:
+                bot.edit_message_text(
+                    f"⏳ Отправляю сообщение <b>{len(targets)}</b> пользователям...",
+                    chat_id=call.message.chat.id,
+                    message_id=call.message.message_id,
+                    parse_mode="HTML",
+                )
+            except Exception:
+                pass
+
+            admin_chat_id = call.message.chat.id
+
+            def _run_retry_broadcast() -> None:
+                sent = 0
+                failed = 0
+                for u in targets:
+                    uid = int(u["user_id"])
+                    u_lang = u.get("lang") or "ru"
+                    u_link = u.get("invite_link")
+                    if not u_link:
+                        db.set_manual_review_requested(uid, False)
+                    kb = service.build_main_keyboard(lang=u_lang, invite_link=u_link)
+                    try:
+                        bot.send_message(
+                            uid,
+                            t("retry_broadcast", u_lang),
+                            parse_mode="HTML",
+                            reply_markup=kb,
+                        )
+                        sent += 1
+                    except Exception:
+                        failed += 1
+                    time.sleep(0.05)
+                try:
+                    bot.send_message(
+                        admin_chat_id,
+                        f"✅ <b>Рассылка завершена!</b>\n"
+                        f"Доставлено: <b>{sent}</b>\n"
+                        f"Не доставлено (заблокировали бота): <b>{failed}</b>",
+                        parse_mode="HTML",
+                    )
+                except Exception:
+                    pass
+
+            threading.Thread(
+                target=_run_retry_broadcast, name="retry-broadcast", daemon=True
+            ).start()
             return
 
         bot.answer_callback_query(call.id)

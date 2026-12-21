@@ -263,6 +263,23 @@ MESSAGES: Dict[str, Dict[str, str]] = {
         "kk": "Репост скриншотын осында жібер немесе /start бас.",
         "en": "Send your repost screenshot here or tap /start.",
     },
+    "retry_broadcast": {
+        "ru": (
+            "⚙️ <b>Небольшое обновление!</b>\n"
+            "Ранее в боте возникли технические неполадки, сейчас мы всё исправили.\n\n"
+            "Пожалуйста, попробуй ещё раз — нажми кнопку ниже, отправь скриншот репоста заново или введи /start 👇"
+        ),
+        "kk": (
+            "⚙️ <b>Кішігірім жаңарту!</b>\n"
+            "Бұрын ботта техникалық ақаулар болған еді, қазір бәрін жөндедік.\n\n"
+            "Өтініш, қайтадан байқап көрші — төмендегі батырманы бас, репост скриншотын қайта жібер немесе /start бас 👇"
+        ),
+        "en": (
+            "⚙️ <b>Quick update!</b>\n"
+            "We experienced some temporary technical issues earlier, and everything is fixed now.\n\n"
+            "Please try again — use the buttons below, resend your repost screenshot, or tap /start 👇"
+        ),
+    },
 }
 
 

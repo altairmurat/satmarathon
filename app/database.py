@@ -564,3 +564,34 @@ class Database:
             cur = conn.cursor()
             cur.execute("SELECT user_id FROM users")
             return [int(r["user_id"]) for r in self._fetchall(cur)]
+
+    def get_users_since(
+        self, since_iso: str = "2026-12-20", only_without_link: bool = False
+    ) -> List[Dict[str, Any]]:
+        """Returns users active on or after `since_iso` (ISO date prefix like '2026-12-20')."""
+        with self.connection() as conn:
+            cur = conn.cursor()
+            if only_without_link:
+                cur.execute(
+                    self._sql(
+                        """
+                        SELECT * FROM users
+                        WHERE (updated_at >= ? OR created_at >= ?)
+                          AND (invite_link IS NULL OR invite_link = '')
+                        ORDER BY updated_at DESC
+                        """
+                    ),
+                    (since_iso, since_iso),
+                )
+            else:
+                cur.execute(
+                    self._sql(
+                        """
+                        SELECT * FROM users
+                        WHERE (updated_at >= ? OR created_at >= ?)
+                        ORDER BY updated_at DESC
+                        """
+                    ),
+                    (since_iso, since_iso),
+                )
+            return self._fetchall(cur)
