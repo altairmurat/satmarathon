@@ -40,6 +40,8 @@ def create_app(settings: Optional[Settings] = None) -> FastAPI:
     worker = ScreenshotVerificationWorker(
         db=db, verifier=verifier, service=service, settings=cfg
     )
+    service.on_new_screenshot_callback = worker.wake
+    service.force_recheck_callback = lambda: worker.wake(force_reset_processing=True)
 
     polling_stop = threading.Event()
     polling_thread: Optional[threading.Thread] = None
@@ -67,52 +69,68 @@ def create_app(settings: Optional[Settings] = None) -> FastAPI:
     @asynccontextmanager
     async def lifespan(_app: FastAPI):
         nonlocal polling_thread
-        db.init_db()
+        try:
+            db.init_db()
+        except Exception as exc:
+            logger.error("init_db error on startup (worker will retry): %s", exc)
         worker.start()
 
-        try:
-            bot.set_my_commands(
-                [telebot.types.BotCommand("start", "Регистрация на SAT Марафон")]
-            )
-            for adm_id in cfg.admin_ids:
+        def _configure_telegram_async() -> None:
+            try:
+                bot.set_my_commands(
+                    [telebot.types.BotCommand("start", "Регистрация на SAT Марафон")]
+                )
+                for adm_id in cfg.admin_ids:
+                    try:
+                        bot.set_my_commands(
+                            [
+                                telebot.types.BotCommand("sendmessage", "Написать своё сообщение всем"),
+                                telebot.types.BotCommand("admin", "Админ-панель и рассылки"),
+                                telebot.types.BotCommand("recheck", "Перепроверить зависшие скрины"),
+                                telebot.types.BotCommand("start", "Стартовое меню"),
+                            ],
+                            scope=telebot.types.BotCommandScopeChat(adm_id),
+                        )
+                    except Exception:
+                        pass
+            except Exception as exc:
+                logger.warning("Could not register bot menu commands: %s", exc)
+
+            if cfg.use_webhook:
+                webhook_target = f"{cfg.webhook_url}/webhook"
                 try:
-                    bot.set_my_commands(
-                        [
-                            telebot.types.BotCommand("sendmessage", "Написать своё сообщение всем"),
-                            telebot.types.BotCommand("admin", "Админ-панель и рассылки"),
-                            telebot.types.BotCommand("start", "Стартовое меню"),
+                    bot.remove_webhook()
+                    time.sleep(0.3)
+                    bot.set_webhook(
+                        url=webhook_target,
+                        secret_token=cfg.webhook_secret,
+                        allowed_updates=[
+                            "message",
+                            "callback_query",
+                            "chat_member",
+                            "my_chat_member",
+                            "channel_post",
                         ],
-                        scope=telebot.types.BotCommandScopeChat(adm_id),
                     )
+                    logger.info("Configured Telegram webhook at %s", webhook_target)
+                except Exception as exc:
+                    logger.error("Failed configuring Telegram webhook: %s", exc)
+            else:
+                nonlocal polling_thread
+                try:
+                    bot.remove_webhook()
                 except Exception:
                     pass
-        except Exception as exc:
-            logger.warning("Could not register bot menu commands: %s", exc)
+                polling_stop.clear()
+                polling_thread = threading.Thread(
+                    target=_run_polling, name="telegram-polling", daemon=True
+                )
+                polling_thread.start()
+                logger.info("Started Telegram bot in long-polling mode")
 
-        if cfg.use_webhook:
-            webhook_target = f"{cfg.webhook_url}/webhook"
-            bot.remove_webhook()
-            time.sleep(0.5)
-            bot.set_webhook(
-                url=webhook_target,
-                secret_token=cfg.webhook_secret,
-                allowed_updates=[
-                    "message",
-                    "callback_query",
-                    "chat_member",
-                    "my_chat_member",
-                    "channel_post",
-                ],
-            )
-            logger.info("Configured Telegram webhook at %s", webhook_target)
-        else:
-            bot.remove_webhook()
-            polling_stop.clear()
-            polling_thread = threading.Thread(
-                target=_run_polling, name="telegram-polling", daemon=True
-            )
-            polling_thread.start()
-            logger.info("Started Telegram bot in long-polling mode")
+        threading.Thread(
+            target=_configure_telegram_async, name="telegram-init", daemon=True
+        ).start()
 
         yield
 
@@ -133,10 +151,19 @@ def create_app(settings: Optional[Settings] = None) -> FastAPI:
     @api.get("/")
     @api.get("/health")
     async def health():
+        pending_cnt = -1
+        try:
+            pending_cnt = db.get_stats()["pending_queue"]
+        except Exception:
+            pass
         return {
             "status": "ok",
+            "version": "2026.12.22-rt1",
             "mode": "webhook" if cfg.use_webhook else "polling",
             "worker_alive": worker.is_alive,
+            "last_worker_tick": worker.last_tick_at,
+            "last_worker_error": worker.last_error,
+            "pending_queue": pending_cnt,
             "database": "postgres" if db.is_postgres else "sqlite",
         }
 

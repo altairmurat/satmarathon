@@ -44,8 +44,15 @@ class Database:
     @contextmanager
     def connection(self):
         if self.is_postgres:
-            conn = psycopg.connect(self.database_url, row_factory=dict_row)
+            conn = psycopg.connect(
+                self.database_url,
+                row_factory=dict_row,
+                connect_timeout=10,
+                prepare_threshold=None,
+            )
             try:
+                with conn.cursor() as setup_cur:
+                    setup_cur.execute("SET lock_timeout = '5s'; SET statement_timeout = '20s';")
                 yield conn
                 conn.commit()
             except Exception:
@@ -423,20 +430,29 @@ class Database:
             )
             return self._fetchone(cur)
 
-    def claim_pending_screenshots(self, limit: int = 5) -> List[Dict[str, Any]]:
+    def reset_all_processing_to_pending(self) -> int:
+        """Force-resets all 'processing' screenshots back to 'pending' (used on redeploy & /recheck)."""
+        with self.connection() as conn:
+            cur = conn.cursor()
+            cur.execute(
+                "UPDATE screenshots SET status = 'pending', checked_at = NULL WHERE status = 'processing'"
+            )
+            return int(cur.rowcount or 0)
+
+    def claim_pending_screenshots(self, limit: int = 1) -> List[Dict[str, Any]]:
         """
-        Recovers stale 'processing' rows (>2 min old, e.g. from killed container during redeploy)
-        and atomically claims up to `limit` pending screenshots.
+        Recovers stale 'processing' rows (>45s old) and atomically claims up to `limit`
+        pending screenshots (1 at a time by default so rows move in real time).
         """
         now = utc_now_iso()
-        stale_cutoff = (datetime.now(timezone.utc) - timedelta(minutes=2)).isoformat()
+        stale_cutoff = (datetime.now(timezone.utc) - timedelta(seconds=45)).isoformat()
         with self.connection() as conn:
             cur = conn.cursor()
             cur.execute(
                 self._sql(
                     """
                     UPDATE screenshots
-                    SET status = 'pending'
+                    SET status = 'pending', checked_at = NULL
                     WHERE status = 'processing'
                       AND (checked_at IS NULL OR checked_at < ?)
                     """

@@ -7,7 +7,7 @@ from telebot import types
 
 from app.bot_handlers import MarathonBotService
 from app.config import Settings
-from app.database import Database
+from app.database import Database, utc_now_iso
 from app.i18n import channel_url, t
 from app.verifier import GeminiRepostVerifier
 
@@ -33,12 +33,18 @@ class ScreenshotVerificationWorker:
         self.service = service
         self.settings = settings
         self._stop_event = threading.Event()
+        self._wake_event = threading.Event()
+        self._force_reset_flag = False
         self._thread: Optional[threading.Thread] = None
+        self.last_tick_at: Optional[str] = None
+        self.last_error: Optional[str] = None
 
     def start(self) -> None:
         if self._thread and self._thread.is_alive():
             return
         self._stop_event.clear()
+        self._force_reset_flag = True
+        self._wake_event.set()
         self._thread = threading.Thread(
             target=self._run_loop, name="gemini-screenshot-worker", daemon=True
         )
@@ -49,8 +55,15 @@ class ScreenshotVerificationWorker:
             self.settings.gemini_model,
         )
 
+    def wake(self, force_reset_processing: bool = False) -> None:
+        """Wakes the worker immediately in real time (and optionally resets all 'processing' rows)."""
+        if force_reset_processing:
+            self._force_reset_flag = True
+        self._wake_event.set()
+
     def stop(self) -> None:
         self._stop_event.set()
+        self._wake_event.set()
         if self._thread and self._thread.is_alive():
             self._thread.join(timeout=5.0)
 
@@ -60,27 +73,54 @@ class ScreenshotVerificationWorker:
 
     def _run_loop(self) -> None:
         while not self._stop_event.is_set():
+            self._wake_event.clear()
+            self.last_tick_at = utc_now_iso()
             try:
-                self.process_batch()
+                if self._force_reset_flag:
+                    self._force_reset_flag = False
+                    recovered = self.db.reset_all_processing_to_pending()
+                    if recovered:
+                        logger.info(
+                            "Reset %s stuck 'processing' screenshots back to 'pending' for immediate recheck",
+                            recovered,
+                        )
+                self.drain_queue()
+                self.last_error = None
             except Exception as exc:
+                self.last_error = str(exc)[:300]
                 logger.exception("Error in screenshot verification worker loop: %s", exc)
-            self._stop_event.wait(self.settings.check_interval_seconds)
+            # Wait either for check_interval_seconds OR an instant wake() trigger
+            self._wake_event.wait(self.settings.check_interval_seconds)
+
+    def drain_queue(self, max_items_per_cycle: int = 50) -> int:
+        """Processes all pending screenshots one-by-one in real time until the queue is empty."""
+        total = 0
+        while not self._stop_event.is_set() and total < max_items_per_cycle:
+            claimed = self.db.claim_pending_screenshots(limit=1)
+            if not claimed:
+                break
+            if total > 0:
+                self._stop_event.wait(1.0)
+            try:
+                self._process_one(claimed[0])
+            except Exception as exc:
+                # Guarantee a single bad row NEVER leaves status='processing'
+                logger.exception("Unhandled error processing screenshot %s: %s", claimed[0].get("id"), exc)
+                try:
+                    self.db.complete_screenshot_check(
+                        screenshot_id=int(claimed[0]["id"]),
+                        approved=False,
+                        ai_verdict_json='{"error": true}',
+                        rejection_reason=f"Worker error: {exc}"[:500],
+                        keep_image=self.settings.keep_image_after_check,
+                    )
+                except Exception:
+                    pass
+            total += 1
+        return total
 
     def process_batch(self, batch_size: int = 3) -> int:
-        pending = self.db.claim_pending_screenshots(limit=batch_size)
-        if not pending:
-            return 0
-
-        processed = 0
-        for idx, item in enumerate(pending):
-            if self._stop_event.is_set():
-                break
-            if idx > 0:
-                # Pace requests within a batch to stay well under RPM limits
-                self._stop_event.wait(2.0)
-            self._process_one(item)
-            processed += 1
-        return processed
+        return self.drain_queue(max_items_per_cycle=batch_size)
 
     def _process_one(self, item: dict) -> None:
         screenshot_id = int(item["id"])

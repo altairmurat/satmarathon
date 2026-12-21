@@ -1,11 +1,15 @@
+from concurrent.futures import ThreadPoolExecutor, TimeoutError as FuturesTimeoutError
 import logging
 import time
-from typing import List
+from typing import Dict, List
 
 from google import genai
 from pydantic import BaseModel, Field
 
 logger = logging.getLogger(__name__)
+
+PER_MODEL_HARD_TIMEOUT_SEC = 18.0
+MODEL_COOLDOWN_SEC = 600.0
 
 TRANSIENT_ERROR_MARKERS = (
     "503",
@@ -25,6 +29,8 @@ TRANSIENT_ERROR_MARKERS = (
 
 
 def _is_transient_model_error(exc: Exception) -> bool:
+    if isinstance(exc, (FuturesTimeoutError, TimeoutError)):
+        return True
     msg = str(exc).lower()
     return any(marker in msg for marker in TRANSIENT_ERROR_MARKERS)
 
@@ -93,10 +99,25 @@ class GeminiRepostVerifier:
         self.model_chain: List[str] = list(dict.fromkeys(m for m in raw_chain if m))
         self.required_channels = required_channels or ["@yourSATbuddy", "@upswithaltair"]
         self.extra_criteria = extra_criteria
+        self._model_cooldown_until: Dict[str, float] = {}
+        self._executor = ThreadPoolExecutor(max_workers=4, thread_name_prefix="gemini-call")
+
+    def _ordered_available_models(self) -> List[str]:
+        now = time.monotonic()
+        ready = [
+            m for m in self.model_chain if self._model_cooldown_until.get(m, 0.0) <= now
+        ]
+        cooling = [
+            m for m in self.model_chain if self._model_cooldown_until.get(m, 0.0) > now
+        ]
+        # Prefer healthy models first; keep cooling models at the tail as last resort
+        return ready + cooling
 
     def verify_screenshot(self, image_b64: str, mime_type: str = "image/jpeg") -> RepostVerificationResult:
         if self.client is None:
             raise RuntimeError("GEMINI_API_KEY is not configured.")
+        if not image_b64:
+            raise RuntimeError("Screenshot image_b64 is empty in database.")
 
         channels_str = ", ".join(self.required_channels)
         system_instruction = (
@@ -123,11 +144,13 @@ class GeminiRepostVerifier:
             "requirement for the SAT Marathon (Dec 26-28, 2026)."
         )
 
+        candidates = self._ordered_available_models()
         last_exc: Exception | None = None
-        for idx, candidate_model in enumerate(self.model_chain):
-            try:
-                interaction = self.client.interactions.create(
-                    model=candidate_model,
+
+        for idx, candidate_model in enumerate(candidates):
+            def _call_model(m: str = candidate_model):
+                return self.client.interactions.create(
+                    model=m,
                     system_instruction=system_instruction,
                     input=[
                         {"type": "text", "text": prompt},
@@ -143,8 +166,12 @@ class GeminiRepostVerifier:
                         "schema": RepostVerificationResult.model_json_schema(),
                     },
                     store=False,
-                    timeout=25.0,
+                    timeout=15.0,
                 )
+
+            try:
+                future = self._executor.submit(_call_model)
+                interaction = future.result(timeout=PER_MODEL_HARD_TIMEOUT_SEC)
 
                 if not interaction.output_text:
                     raise RuntimeError(
@@ -152,6 +179,7 @@ class GeminiRepostVerifier:
                     )
 
                 result = RepostVerificationResult.model_validate_json(interaction.output_text)
+                self._model_cooldown_until.pop(candidate_model, None)
                 logger.info(
                     "Gemini repost check (%s): valid=%s confidence=%.2f type=%s",
                     candidate_model,
@@ -162,17 +190,21 @@ class GeminiRepostVerifier:
                 return result
             except Exception as exc:
                 last_exc = exc
-                has_next = idx + 1 < len(self.model_chain)
-                if has_next and _is_transient_model_error(exc):
-                    next_model = self.model_chain[idx + 1]
-                    logger.warning(
-                        "Model %s unavailable/busy (%s); falling back immediately to %s",
-                        candidate_model,
-                        exc,
-                        next_model,
+                has_next = idx + 1 < len(candidates)
+                if _is_transient_model_error(exc):
+                    self._model_cooldown_until[candidate_model] = (
+                        time.monotonic() + MODEL_COOLDOWN_SEC
                     )
-                    time.sleep(0.8)
-                    continue
+                    if has_next:
+                        next_model = candidates[idx + 1]
+                        logger.warning(
+                            "Model %s unavailable/timed out (%s); cooling down 10m and switching immediately to %s",
+                            candidate_model,
+                            exc,
+                            next_model,
+                        )
+                        time.sleep(0.3)
+                        continue
                 raise
 
         assert last_exc is not None

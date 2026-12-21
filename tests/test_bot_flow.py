@@ -269,6 +269,39 @@ class TestMarathonBotFlow(unittest.TestCase):
         errored = self.db.get_users_with_screenshot_error("2026-12-20")
         self.assertEqual({u["user_id"] for u in errored}, {5001, 5002})
 
+    def test_redeploy_immediately_rechecks_all_processing_and_pending_rows(self):
+        self.bot.get_chat_member.return_value = SimpleNamespace(status="member")
+        self.bot.create_chat_invite_link.side_effect = [
+            SimpleNamespace(invite_link=f"https://t.me/+link{i}") for i in range(10)
+        ]
+        self.verifier.verify_screenshot.return_value = RepostVerificationResult(
+            is_valid_repost=True,
+            confidence=0.98,
+            detected_share_type="telegram_story",
+            reason_ru="Ок",
+            reason_kk="Жарайды",
+            reason_en="Ok",
+        )
+
+        # Create 3 stuck 'processing' rows + 3 'pending' rows (matching the Supabase state)
+        for i in range(1, 7):
+            uid = 7000 + i
+            self.db.upsert_user(uid, f"user_{i}", f"Student{i}", None)
+            sid = self.db.enqueue_screenshot(uid, f"file_{i}", f"uniq_{i}", f"hash_{i}", "image/jpeg", "ZmFrZQ==")
+            if i <= 3:
+                with self.db.connection() as conn:
+                    conn.cursor().execute("UPDATE screenshots SET status = 'processing' WHERE id = ?", (sid,))
+
+        self.assertEqual(self.db.get_stats()["pending_queue"], 6)
+
+        recovered = self.db.reset_all_processing_to_pending()
+        self.assertEqual(recovered, 3)
+
+        drained = self.worker.drain_queue()
+        self.assertEqual(drained, 6)
+        self.assertEqual(self.db.get_stats()["pending_queue"], 0)
+        self.assertEqual(self.db.get_stats()["links_issued"], 6)
+
     @patch("app.server.telebot.TeleBot")
     def test_fastapi_health_and_webhook_secret_auth(self, mock_telebot_cls):
         mock_bot_instance = MagicMock()

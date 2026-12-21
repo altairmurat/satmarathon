@@ -38,6 +38,8 @@ class MarathonBotService:
         self.pending_admin_compose: set[int] = set()
         # Maps admin_id -> {"mode": "copy", "chat_id": int, "message_id": int} or {"mode": "text", "text": str}
         self.staged_admin_broadcast: Dict[int, dict] = {}
+        self.on_new_screenshot_callback = None
+        self.force_recheck_callback = None
 
     def _get_user_lock(self, user_id: int) -> threading.Lock:
         with self._locks_guard:
@@ -450,6 +452,12 @@ def register_handlers(bot: telebot.TeleBot, service: MarathonBotService) -> None
             adm_kb = types.InlineKeyboardMarkup()
             adm_kb.row(
                 types.InlineKeyboardButton(
+                    f"⚡ Перепроверить очередь сейчас ({stats['pending_queue']})",
+                    callback_data="adm_force_recheck",
+                )
+            )
+            adm_kb.row(
+                types.InlineKeyboardButton(
                     f"🔄 «Попробуйте ещё раз» получившим Error ({errored_count})",
                     callback_data="adm_retry_ask:errored",
                 )
@@ -468,6 +476,22 @@ def register_handlers(bot: telebot.TeleBot, service: MarathonBotService) -> None
                 f"⚠️ Ошибка при загрузке статистики: <code>{html.escape(str(exc))}</code>",
                 parse_mode="HTML",
             )
+
+    @bot.message_handler(commands=["recheck"], chat_types=["private"])
+    def cmd_recheck(message: types.Message) -> None:
+        if message.from_user.id not in settings.admin_ids:
+            return
+        recovered = db.reset_all_processing_to_pending()
+        if service.force_recheck_callback:
+            service.force_recheck_callback()
+        stats = db.get_stats()
+        bot.reply_to(
+            message,
+            f"⚡ Запущена мгновенная перепроверка!\n"
+            f"Возвращено из processing в очередь: <b>{recovered}</b>\n"
+            f"Всего в очереди сейчас: <b>{stats['pending_queue']}</b>",
+            parse_mode="HTML",
+        )
 
     @bot.message_handler(commands=["approve"], chat_types=["private"])
     def cmd_approve(message: types.Message) -> None:
@@ -866,6 +890,25 @@ def register_handlers(bot: telebot.TeleBot, service: MarathonBotService) -> None
             ).start()
             return
 
+        if data == "adm_force_recheck":
+            if call.from_user.id not in settings.admin_ids:
+                bot.answer_callback_query(call.id, "Unauthorized", show_alert=True)
+                return
+            recovered = db.reset_all_processing_to_pending()
+            if service.force_recheck_callback:
+                service.force_recheck_callback()
+            stats = db.get_stats()
+            bot.answer_callback_query(
+                call.id, f"⚡ Перепроверка запущена! В очереди: {stats['pending_queue']}"
+            )
+            bot.send_message(
+                call.message.chat.id,
+                f"⚡ <b>Запущена мгновенная перепроверка скриншотов!</b>\n"
+                f"Сброшено из processing: <b>{recovered}</b> | Сейчас проверяется: <b>{stats['pending_queue']}</b>",
+                parse_mode="HTML",
+            )
+            return
+
         if data == "adm_compose_start":
             if call.from_user.id not in settings.admin_ids:
                 bot.answer_callback_query(call.id, "Unauthorized", show_alert=True)
@@ -1098,6 +1141,11 @@ def register_handlers(bot: telebot.TeleBot, service: MarathonBotService) -> None
             mime_type=mime_type,
             image_b64=image_b64,
         )
+        if service.on_new_screenshot_callback:
+            try:
+                service.on_new_screenshot_callback()
+            except Exception:
+                pass
         bot.reply_to(message, t("screenshot_queued", lang), parse_mode="HTML")
 
     @bot.message_handler(content_types=["new_chat_members"])
