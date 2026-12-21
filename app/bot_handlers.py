@@ -1031,6 +1031,9 @@ def register_handlers(bot: telebot.TeleBot, service: MarathonBotService) -> None
     @bot.my_chat_member_handler()
     def handle_bot_added_or_promoted(update: types.ChatMemberUpdated) -> None:
         chat = update.chat
+        if chat.type == "private":
+            # Ignore private DM block/unblock events from regular users
+            return
         new_member = update.new_chat_member
         status = getattr(new_member, "status", "")
         can_invite = getattr(new_member, "can_invite_users", None)
