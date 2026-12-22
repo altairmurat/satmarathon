@@ -85,6 +85,7 @@ def create_app(settings: Optional[Settings] = None) -> FastAPI:
                         bot.set_my_commands(
                             [
                                 telebot.types.BotCommand("sendmessage", "Написать своё сообщение всем"),
+                                telebot.types.BotCommand("sendmessageperson", "Написать конкретному человеку"),
                                 telebot.types.BotCommand("admin", "Админ-панель и рассылки"),
                                 telebot.types.BotCommand("recheck", "Перепроверить зависшие скрины"),
                                 telebot.types.BotCommand("start", "Стартовое меню"),

@@ -302,6 +302,14 @@ class TestMarathonBotFlow(unittest.TestCase):
         self.assertEqual(self.db.get_stats()["pending_queue"], 0)
         self.assertEqual(self.db.get_stats()["links_issued"], 6)
 
+    def test_get_user_by_username_or_id(self):
+        self.db.upsert_user(7161859546, "AduBonich", "aduka", None)
+        self.assertEqual(self.db.get_user_by_username_or_id("@adubonich")["user_id"], 7161859546)
+        self.assertEqual(self.db.get_user_by_username_or_id("ADUBONICH")["user_id"], 7161859546)
+        self.assertEqual(self.db.get_user_by_username_or_id("https://t.me/adubonich")["user_id"], 7161859546)
+        self.assertEqual(self.db.get_user_by_username_or_id("7161859546")["user_id"], 7161859546)
+        self.assertIsNone(self.db.get_user_by_username_or_id("@nonexistent_user"))
+
     @patch("app.server.telebot.TeleBot")
     def test_fastapi_health_and_webhook_secret_auth(self, mock_telebot_cls):
         mock_bot_instance = MagicMock()

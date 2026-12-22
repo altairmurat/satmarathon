@@ -36,6 +36,8 @@ class MarathonBotService:
         self._invite_locks: Dict[int, threading.Lock] = {}
         self._locks_guard = threading.Lock()
         self.pending_admin_compose: set[int] = set()
+        # Maps admin_id -> target user dict when waiting for a 1-on-1 DM media/message
+        self.pending_admin_dm: Dict[int, dict] = {}
         # Maps admin_id -> {"mode": "copy", "chat_id": int, "message_id": int} or {"mode": "text", "text": str}
         self.staged_admin_broadcast: Dict[int, dict] = {}
         self.on_new_screenshot_callback = None
@@ -348,10 +350,138 @@ def register_handlers(bot: telebot.TeleBot, service: MarathonBotService) -> None
     @bot.message_handler(commands=["cancel"], chat_types=["private"])
     def cmd_cancel(message: types.Message) -> None:
         uid = message.from_user.id
-        if uid in service.pending_admin_compose or uid in service.staged_admin_broadcast:
+        if (
+            uid in service.pending_admin_compose
+            or uid in service.staged_admin_broadcast
+            or uid in service.pending_admin_dm
+        ):
             service.pending_admin_compose.discard(uid)
             service.staged_admin_broadcast.pop(uid, None)
-            bot.reply_to(message, "✖️ Рассылка отменена.")
+            service.pending_admin_dm.pop(uid, None)
+            bot.reply_to(message, "✖️ Отправка отменена.")
+
+    @bot.message_handler(
+        commands=["sendMessagePerson", "sendmessageperson"], chat_types=["private"]
+    )
+    def cmd_send_message_person(message: types.Message) -> None:
+        admin_id = message.from_user.id
+        if admin_id not in settings.admin_ids:
+            return
+
+        raw_text = message.text or ""
+        # Split off command token while preserving newlines in message body
+        after_cmd = raw_text.split(None, 1)
+        if len(after_cmd) < 2 or not after_cmd[1].strip():
+            bot.reply_to(
+                message,
+                "👤 <b>Личное сообщение пользователю:</b>\n\n"
+                "Напиши в формате:\n"
+                "<code>/sendMessagePerson @username привет, отправь скрин ещё раз!</code>\n\n"
+                "<i>(Вместо @username можно указать числовой ID. Если написать только "
+                "<code>/sendMessagePerson @username</code> без текста, следующим сообщением можно скинуть фото/голосовое).</i>",
+                parse_mode="HTML",
+            )
+            return
+
+        rest = after_cmd[1].strip()
+        target_parts = rest.split(None, 1)
+        target_handle = target_parts[0]
+        body_text = target_parts[1].strip() if len(target_parts) > 1 else ""
+
+        target_user = db.get_user_by_username_or_id(target_handle)
+        if not target_user:
+            bot.reply_to(
+                message,
+                f"❌ Пользователь <code>{html.escape(target_handle)}</code> не найден в базе бота.\n"
+                f"<i>Убедись, что он уже запускал бота (/start) и ник написан без опечаток, либо укажи его числовой ID.</i>",
+                parse_mode="HTML",
+            )
+            return
+
+        target_uid = int(target_user["user_id"])
+        uname_disp = (
+            f"@{target_user['username']}"
+            if target_user.get("username")
+            else target_user.get("first_name") or str(target_uid)
+        )
+
+        if not body_text:
+            service.pending_admin_compose.discard(admin_id)
+            service.pending_admin_dm[admin_id] = target_user
+            kb = types.InlineKeyboardMarkup()
+            kb.row(types.InlineKeyboardButton("✖️ Отмена", callback_data="adm_custom_cancel"))
+            bot.reply_to(
+                message,
+                f"✍️ Отправь сообщение (текст, фото, голосовое и т.д.) для <b>{html.escape(uname_disp)}</b> "
+                f"(ID: <code>{target_uid}</code>):",
+                parse_mode="HTML",
+                reply_markup=kb,
+            )
+            return
+
+        try:
+            try:
+                bot.send_message(target_uid, body_text, parse_mode="HTML")
+            except Exception:
+                bot.send_message(target_uid, body_text)
+            bot.reply_to(
+                message,
+                f"✅ Сообщение доставлено пользователю <b>{html.escape(uname_disp)}</b> (ID: <code>{target_uid}</code>)!",
+                parse_mode="HTML",
+            )
+        except Exception as exc:
+            bot.reply_to(
+                message,
+                f"❌ Не удалось отправить сообщение <b>{html.escape(uname_disp)}</b> (возможно, заблокировал бота):\n"
+                f"<code>{html.escape(str(exc))}</code>",
+                parse_mode="HTML",
+            )
+
+    @bot.message_handler(
+        func=lambda m: m.from_user is not None
+        and m.from_user.id in service.pending_admin_dm
+        and not ((m.text or "").startswith("/")),
+        chat_types=["private"],
+        content_types=[
+            "text",
+            "photo",
+            "video",
+            "audio",
+            "voice",
+            "video_note",
+            "document",
+            "animation",
+            "sticker",
+        ],
+    )
+    def handle_admin_direct_dm(message: types.Message) -> None:
+        admin_id = message.from_user.id
+        target_user = service.pending_admin_dm.pop(admin_id, None)
+        if not target_user:
+            return
+        target_uid = int(target_user["user_id"])
+        uname_disp = (
+            f"@{target_user['username']}"
+            if target_user.get("username")
+            else target_user.get("first_name") or str(target_uid)
+        )
+        try:
+            bot.copy_message(
+                chat_id=target_uid,
+                from_chat_id=message.chat.id,
+                message_id=message.message_id,
+            )
+            bot.reply_to(
+                message,
+                f"✅ Отправлено пользователю <b>{html.escape(uname_disp)}</b> (ID: <code>{target_uid}</code>)!",
+                parse_mode="HTML",
+            )
+        except Exception as exc:
+            bot.reply_to(
+                message,
+                f"❌ Не удалось доставить <b>{html.escape(uname_disp)}</b>:\n<code>{html.escape(str(exc))}</code>",
+                parse_mode="HTML",
+            )
 
     @bot.message_handler(
         commands=["sendMessage", "sendmessage"], chat_types=["private"]
@@ -447,6 +577,7 @@ def register_handlers(bot: telebot.TeleBot, service: MarathonBotService) -> None
                 f"⚠️ <b>Получили Error при отправке фото (с 20 дек):</b> <b>{errored_count}</b>\n\n"
                 "<b>Admin commands:</b>\n"
                 "• <code>/sendMessage</code> — написать своё сообщение всем\n"
+                "• <code>/sendMessagePerson @nick текст</code> — написать одному человеку\n"
                 "• <code>/approve &lt;user_id&gt;</code> — вручную одобрить репост"
             )
             adm_kb = types.InlineKeyboardMarkup()
@@ -926,6 +1057,7 @@ def register_handlers(bot: telebot.TeleBot, service: MarathonBotService) -> None
                 return
             service.pending_admin_compose.discard(call.from_user.id)
             service.staged_admin_broadcast.pop(call.from_user.id, None)
+            service.pending_admin_dm.pop(call.from_user.id, None)
             bot.answer_callback_query(call.id, "Отменено")
             try:
                 bot.edit_message_text(

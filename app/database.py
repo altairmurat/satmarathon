@@ -226,6 +226,38 @@ class Database:
             cur.execute(self._sql("SELECT * FROM users WHERE user_id = ?"), (user_id,))
             return self._fetchone(cur)
 
+    def get_user_by_username_or_id(self, identifier: str) -> Optional[Dict[str, Any]]:
+        cleaned = identifier.strip()
+        if cleaned.startswith("https://t.me/"):
+            cleaned = cleaned.removeprefix("https://t.me/").strip("/")
+        elif cleaned.startswith("t.me/"):
+            cleaned = cleaned.removeprefix("t.me/").strip("/")
+        cleaned = cleaned.lstrip("@").strip()
+        if not cleaned:
+            return None
+
+        with self.connection() as conn:
+            cur = conn.cursor()
+            if cleaned.isdigit():
+                cur.execute(
+                    self._sql("SELECT * FROM users WHERE user_id = ?"), (int(cleaned),)
+                )
+                row = self._fetchone(cur)
+                if row is not None:
+                    return row
+            cur.execute(
+                self._sql(
+                    """
+                    SELECT * FROM users
+                    WHERE LOWER(username) = LOWER(?)
+                    ORDER BY updated_at DESC
+                    LIMIT 1
+                    """
+                ),
+                (cleaned,),
+            )
+            return self._fetchone(cur)
+
     def set_user_lang(self, user_id: int, lang: str) -> None:
         now = utc_now_iso()
         with self.connection() as conn:
