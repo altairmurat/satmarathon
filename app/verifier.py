@@ -1,15 +1,15 @@
-from concurrent.futures import ThreadPoolExecutor, TimeoutError as FuturesTimeoutError
 import logging
 import time
 from typing import Dict, List
 
+import httpx
 from google import genai
 from pydantic import BaseModel, Field
 
 logger = logging.getLogger(__name__)
 
-PER_MODEL_HARD_TIMEOUT_SEC = 40.0
 MODEL_COOLDOWN_SEC = 300.0
+REQUEST_HTTPX_TIMEOUT = httpx.Timeout(25.0, connect=8.0)
 
 TRANSIENT_ERROR_MARKERS = (
     "503",
@@ -25,13 +25,15 @@ TRANSIENT_ERROR_MARKERS = (
     "quota",
     "timed out",
     "timeout",
+    "connecterror",
+    "readtimeout",
 )
 
 
 def _is_transient_model_error(exc: Exception) -> bool:
-    if isinstance(exc, (FuturesTimeoutError, TimeoutError)):
+    if isinstance(exc, (TimeoutError, httpx.TimeoutException, httpx.TransportError)):
         return True
-    msg = str(exc).lower()
+    msg = f"{type(exc).__name__}: {exc}".lower()
     return any(marker in msg for marker in TRANSIENT_ERROR_MARKERS)
 
 
@@ -39,7 +41,7 @@ class RepostVerificationResult(BaseModel):
     is_valid_repost: bool = Field(
         description=(
             "True ONLY if the screenshot clearly proves the user reposted, shared to a Story "
-            "(Telegram Story, Instagram Story, WhatsApp Status, etc.), or forwarded the SAT Marathon "
+            "(Telegram Story, Instagram Story, WhatsApp Status, etc.), or forwarded/sent the SAT Marathon "
             "announcement post to another chat/channel. False if it is just a plain view of the "
             "original channel without sharing/reposting, or an unrelated/fake/blank image."
         )
@@ -74,33 +76,50 @@ class RepostVerificationResult(BaseModel):
     )
 
 
+def _build_fast_genai_client(api_key: str) -> genai.Client:
+    """
+    Creates a GenAI client with SDK internal multi-minute retries disabled (`attempts=1`)
+    and a strict 25s socket timeout so 503/429 errors fail over to backup models in <0.5s
+    instead of hanging worker threads.
+    """
+    try:
+        return genai.Client(
+            api_key=api_key,
+            http_options={
+                "timeout": 25_000,
+                "retry_options": {"attempts": 1},
+            },
+        )
+    except Exception:
+        return genai.Client(api_key=api_key, http_options={"timeout": 25_000})
+
+
 class GeminiRepostVerifier:
     """Verifies repost screenshots using the official Google GenAI Interactions API."""
 
     def __init__(
         self,
         api_key: str,
-        model: str = "gemini-4-hydrogen",
+        model: str = "gemini-3.5-flash-lite",
         fallback_models: List[str] | None = None,
         required_channels: List[str] | None = None,
         extra_criteria: str = "",
     ):
-        self.client = genai.Client(api_key=api_key) if api_key else None
+        self.client = _build_fast_genai_client(api_key) if api_key else None
         self.model = model
         default_fallbacks = [
             "gemini-3.5-flash-lite",
             "gemini-3.1-flash-lite",
+            "gemini-4-hydrogen",
             "gemini-4-neon",
         ]
         raw_chain = [model] + (
             fallback_models if fallback_models is not None else default_fallbacks
         )
-        # Deduplicate while preserving order
         self.model_chain: List[str] = list(dict.fromkeys(m for m in raw_chain if m))
         self.required_channels = required_channels or ["@yourSATbuddy", "@upswithaltair"]
         self.extra_criteria = extra_criteria
         self._model_cooldown_until: Dict[str, float] = {}
-        self._executor = ThreadPoolExecutor(max_workers=4, thread_name_prefix="gemini-call")
 
     def _ordered_available_models(self) -> List[str]:
         now = time.monotonic()
@@ -110,7 +129,6 @@ class GeminiRepostVerifier:
         cooling = [
             m for m in self.model_chain if self._model_cooldown_until.get(m, 0.0) > now
         ]
-        # Prefer healthy models first; keep cooling models at the tail as last resort
         return ready + cooling
 
     def verify_screenshot(self, image_b64: str, mime_type: str = "image/jpeg") -> RepostVerificationResult:
@@ -149,9 +167,15 @@ class GeminiRepostVerifier:
         last_exc: Exception | None = None
 
         for idx, candidate_model in enumerate(candidates):
-            def _call_model(m: str = candidate_model):
-                return self.client.interactions.create(
-                    model=m,
+            # Gemini 4 defaults to high thinking; set low. Gemini 3.5/3.1 Flash-Lite already default to minimal.
+            gen_cfg = (
+                {"thinking_level": "low"}
+                if candidate_model.startswith("gemini-4")
+                else {"thinking_level": "minimal"}
+            )
+            try:
+                interaction = self.client.interactions.create(
+                    model=candidate_model,
                     system_instruction=system_instruction,
                     input=[
                         {"type": "text", "text": prompt},
@@ -166,18 +190,14 @@ class GeminiRepostVerifier:
                         "mime_type": "application/json",
                         "schema": RepostVerificationResult.model_json_schema(),
                     },
-                    generation_config={"thinking_level": "low"},
+                    generation_config=gen_cfg,
                     store=False,
-                    timeout=35.0,
+                    timeout=REQUEST_HTTPX_TIMEOUT,
                 )
-
-            try:
-                future = self._executor.submit(_call_model)
-                interaction = future.result(timeout=PER_MODEL_HARD_TIMEOUT_SEC)
 
                 if not interaction.output_text:
                     raise RuntimeError(
-                        f"{candidate_model} returned an empty response for screenshot verification."
+                        f"{candidate_model} returned an empty response."
                     )
 
                 result = RepostVerificationResult.model_validate_json(interaction.output_text)
@@ -200,12 +220,13 @@ class GeminiRepostVerifier:
                     if has_next:
                         next_model = candidates[idx + 1]
                         logger.warning(
-                            "Model %s unavailable/timed out (%s); cooling down 10m and switching immediately to %s",
+                            "Model %s failed (%s: %s); cooling down 5m and switching immediately to %s",
                             candidate_model,
+                            type(exc).__name__,
                             exc,
                             next_model,
                         )
-                        time.sleep(0.3)
+                        time.sleep(0.2)
                         continue
                 raise
 

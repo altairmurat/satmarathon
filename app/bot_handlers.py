@@ -1240,13 +1240,17 @@ def register_handlers(bot: telebot.TeleBot, service: MarathonBotService) -> None
         mime_type = "image/jpeg"
 
         if message.content_type == "photo" and message.photo:
-            best_photo = message.photo[-1]
+            sized = [p for p in message.photo if getattr(p, "width", 0) <= 1280]
+            best_photo = sized[-1] if sized else message.photo[-1]
             file_id = best_photo.file_id
             file_unique_id = best_photo.file_unique_id
             mime_type = "image/jpeg"
         elif message.content_type == "document" and message.document:
             doc_mime = (message.document.mime_type or "").lower()
             if doc_mime not in ALLOWED_IMAGE_MIMES:
+                bot.reply_to(message, t("not_an_image", lang), parse_mode="HTML")
+                return
+            if (getattr(message.document, "file_size", 0) or 0) > 5 * 1024 * 1024:
                 bot.reply_to(message, t("not_an_image", lang), parse_mode="HTML")
                 return
             file_id = message.document.file_id

@@ -49,11 +49,11 @@ class Settings:
         "Merely opening and screenshotting the @upswithaltair or @yourSATbuddy channel feed "
         "without reposting/forwarding/sharing it to a story or another chat does NOT count."
     )
-    gemini_model: str = "gemini-4-hydrogen"
+    gemini_model: str = "gemini-3.5-flash-lite"
     gemini_fallback_models: List[str] = field(
         default_factory=lambda: [
-            "gemini-3.5-flash-lite",
             "gemini-3.1-flash-lite",
+            "gemini-4-hydrogen",
             "gemini-4-neon",
         ]
     )
@@ -111,7 +111,7 @@ def load_settings() -> Settings:
 
     raw_fallbacks = os.getenv(
         "GEMINI_FALLBACK_MODELS",
-        "gemini-3.5-flash-lite,gemini-3.1-flash-lite,gemini-4-neon",
+        "gemini-3.5-flash-lite,gemini-3.1-flash-lite,gemini-4-hydrogen,gemini-4-neon",
     )
     fallback_models = [m.strip() for m in raw_fallbacks.split(",") if m.strip()]
 
@@ -125,7 +125,7 @@ def load_settings() -> Settings:
         required_channels=channels,
         repost_post_url=os.getenv("REPOST_POST_URL", "https://t.me/upswithaltair").strip(),
         repost_verification_criteria=criteria or default_criteria,
-        gemini_model=os.getenv("GEMINI_MODEL", "gemini-4-hydrogen").strip() or "gemini-4-hydrogen",
+        gemini_model=os.getenv("GEMINI_MODEL", "gemini-3.5-flash-lite").strip() or "gemini-3.5-flash-lite",
         gemini_fallback_models=fallback_models,
         check_interval_seconds=interval,
         admin_ids=_parse_admin_ids(os.getenv("ADMIN_IDS", "")),

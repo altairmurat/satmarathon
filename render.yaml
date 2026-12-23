@@ -20,7 +20,7 @@ services:
       - key: REPOST_POST_URL
         value: "https://t.me/upswithaltair"
       - key: GEMINI_MODEL
-        value: "gemini-4-hydrogen"
+        value: "gemini-3.5-flash-lite"
       - key: CHECK_INTERVAL_SECONDS
         value: "10"
       - key: ADMIN_IDS
